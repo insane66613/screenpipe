@@ -34,6 +34,7 @@ fn read_provider(base: &Path) -> Result<ResolvedPreset> {
                             | "openai"
                             | "openai-chatgpt"
                             | "anthropic"
+                            | "mistral"
                             | "custom"
                             | "ollama"
                     )

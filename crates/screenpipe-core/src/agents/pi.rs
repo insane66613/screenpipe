@@ -124,6 +124,34 @@ const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 /// request field. Pi otherwise sends `store: false` for standard-compatible
 /// providers, so disable that capability on each Gemini model while preserving
 /// any other explicit compatibility overrides.
+/// Mistral's API rejects the OpenAI-only `store` request param with
+/// 422 "Extra inputs are not permitted". pi sends `store: false` whenever
+/// compat.supportsStore is true (the openai-completions default), so force it
+/// off on every model in the mistral provider entry — including entries written
+/// by an older run that predated this fix.
+pub fn apply_mistral_provider_compat(provider: &mut serde_json::Value) {
+    let Some(models) = provider
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for model in models {
+        let Some(model_object) = model.as_object_mut() else {
+            continue;
+        };
+        let compat = model_object
+            .entry("compat".to_string())
+            .or_insert_with(|| json!({}));
+        if !compat.is_object() {
+            *compat = json!({});
+        }
+        if let Some(compat_object) = compat.as_object_mut() {
+            compat_object.insert("supportsStore".to_string(), json!(false));
+        }
+    }
+}
+
 pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
     let normalized_base_url = provider
         .get("baseUrl")
@@ -1492,6 +1520,11 @@ impl PiExecutor {
                         provider_url.unwrap_or("https://api.anthropic.com"),
                         "$ANTHROPIC_API_KEY",
                     ),
+                    "mistral" => (
+                        "mistral",
+                        provider_url.unwrap_or("https://api.mistral.ai/v1"),
+                        "$MISTRAL_API_KEY",
+                    ),
                     other => (other, provider_url.unwrap_or(""), "$CUSTOM_API_KEY"),
                 };
 
@@ -1512,13 +1545,20 @@ impl PiExecutor {
                         "openai-completions"
                     };
 
-                    let new_model = json!({
+                    let mut new_model = json!({
                         "id": mdl,
                         "name": mdl,
                         "input": ["text", "image"],
                         "maxTokens": 4096,
                         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
                     });
+                    if prov == "mistral" {
+                        // Mistral rejects the OpenAI-only `store` param with
+                        // 422 "Extra inputs are not permitted"; pi sends it when
+                        // compat.supportsStore is true (the openai-completions
+                        // default). Disable it for Mistral models.
+                        new_model["compat"] = json!({"supportsStore": false});
+                    }
 
                     // Field-level merge: preserve user-set baseUrl/apiKey when present
                     // (e.g. jeffutter's `~/.pi/agent/models.json` "ollama" pointing at his
@@ -1571,6 +1611,9 @@ impl PiExecutor {
                             }
                             if prov == "custom" {
                                 apply_custom_provider_compat(entry);
+                            }
+                            if prov == "mistral" {
+                                apply_mistral_provider_compat(entry);
                             }
                         }
                     }
@@ -1858,6 +1901,9 @@ impl PiExecutor {
                     "anthropic" | "anthropic-byok" => {
                         cmd.env("ANTHROPIC_API_KEY", key);
                     }
+                    "mistral" => {
+                        cmd.env("MISTRAL_API_KEY", key);
+                    }
                     "custom" => {
                         cmd.env("CUSTOM_API_KEY", key);
                     }
@@ -2014,6 +2060,9 @@ impl PiExecutor {
                     }
                     "anthropic" | "anthropic-byok" => {
                         cmd.env("ANTHROPIC_API_KEY", key);
+                    }
+                    "mistral" => {
+                        cmd.env("MISTRAL_API_KEY", key);
                     }
                     "custom" => {
                         cmd.env("CUSTOM_API_KEY", key);

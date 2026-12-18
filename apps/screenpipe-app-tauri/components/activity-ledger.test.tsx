@@ -342,6 +342,11 @@ const LEDGER_ARTIFACTS_RESPONSE = {
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.setSystemTime(new Date("2026-08-17T20:00:00Z"));
+  // The dev billing bypass must be off for the restricted-path tests —
+  // .env.local can enable it in a dev checkout.
+  vi.stubEnv("TAURI_ENV_DEBUG", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_E2E", "false");
   mocks.getAppServerBaseUrl.mockResolvedValue("http://localhost:11535");
   mocks.refreshApiConfig.mockResolvedValue(undefined);
   mocks.eventListeners.clear();
@@ -455,6 +460,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
 });
 
 async function generateActivities(): Promise<void> {
@@ -540,6 +546,16 @@ describe("activity history helpers", () => {
     expect(range?.start.toISOString()).toBe("2026-08-17T08:02:00.000Z");
     expect(range?.end.toISOString()).toBe("2026-08-18T08:02:00.000Z");
     expect(range!.end.getTime() - range!.start.getTime()).toBe(86_400_000);
+  });
+
+  it("does not restrict activity ranges in dev builds (billing bypass), matching the native dev bypass", () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    const now = new Date("2026-08-24T12:00:00.000Z");
+    const requested = {
+      start: new Date("2026-08-17T12:00:00.000Z"),
+      end: new Date("2026-08-25T12:00:00.000Z"),
+    };
+    expect(effectiveActivityRange(requested, null, now)).toBe(requested);
   });
 
   it("limits free and unattributed activity ranges while preserving paid ranges", () => {

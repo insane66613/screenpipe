@@ -589,6 +589,10 @@ const AISection = ({
         newUrl = "https://api.anthropic.com";
         newModel = "claude-sonnet-5";
         break;
+      case "mistral":
+        newUrl = "https://api.mistral.ai/v1";
+        newModel = "mistral-medium-latest";
+        break;
       case "screenpipe-cloud":
         newUrl = ""; // Pi uses RPC mode, not HTTP
         newModel = "auto";
@@ -1061,7 +1065,12 @@ const AISection = ({
           break;
 
         case "openai":
-          const r = await tauriFetchWithDeadline("https://api.openai.com/v1/models", {
+        case "mistral": {
+          const modelsUrl =
+            settingsPreset?.provider === "mistral"
+              ? "https://api.mistral.ai/v1/models"
+              : "https://api.openai.com/v1/models";
+          const r = await tauriFetchWithDeadline(modelsUrl, {
             headers: {
               Authorization: `Bearer ${settingsPreset?.apiKey}`,
             },
@@ -1078,10 +1087,11 @@ const AISection = ({
           const models = d.data.map((model: { id: string }) => ({
             id: model.id,
             name: model.id,
-            provider: "openai",
+            provider: settingsPreset?.provider,
           }));
           setModels(models);
           break;
+        }
         case "custom":
           try {
             const customResponse = await tauriFetchWithDeadline(

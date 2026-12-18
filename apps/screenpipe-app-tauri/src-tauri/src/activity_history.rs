@@ -556,11 +556,21 @@ fn restricted_history_in_range(
 
 fn activity_history_is_restricted(app: &AppHandle) -> bool {
     let settings = SettingsStore::get(app).ok().flatten().unwrap_or_default();
-    settings_restrict_activity_history(&settings, crate::app_mode::for_settings(&settings))
+    settings_restrict_activity_history(
+        &settings,
+        crate::app_mode::for_settings(&settings),
+        cfg!(debug_assertions),
+    )
 }
 
-fn settings_restrict_activity_history(settings: &SettingsStore, is_enterprise_build: bool) -> bool {
-    !is_enterprise_build && settings.is_free_or_unattributed_user()
+fn settings_restrict_activity_history(
+    settings: &SettingsStore,
+    is_enterprise_build: bool,
+    dev_bypass: bool,
+) -> bool {
+    // Debug builds bypass the consumer restriction while developing locally —
+    // same rule as server_access_policy's dev bypass.
+    !is_enterprise_build && !dev_bypass && settings.is_free_or_unattributed_user()
 }
 
 pub(crate) fn provider_config(
@@ -2508,14 +2518,32 @@ mod tests {
             "requires_enterprise_app": true
         }));
 
-        assert!(settings_restrict_activity_history(&enterprise, false));
+        assert!(settings_restrict_activity_history(&enterprise, false, false));
         assert!(!settings_restrict_activity_history(
             &SettingsStore::default(),
             true,
+            false,
         ));
         assert!(settings_restrict_activity_history(
             &SettingsStore::default(),
             false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn debug_build_bypasses_the_consumer_activity_history_restriction() {
+        // Matches server_access_policy: dev builds are never billing-gated.
+        assert!(!settings_restrict_activity_history(
+            &SettingsStore::default(),
+            false,
+            true,
+        ));
+        // Enterprise builds stay unrestricted regardless of the bypass.
+        assert!(!settings_restrict_activity_history(
+            &SettingsStore::default(),
+            true,
+            true,
         ));
     }
 

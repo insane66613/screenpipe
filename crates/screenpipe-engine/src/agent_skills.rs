@@ -574,7 +574,16 @@ pub(crate) async fn learning_chats_handler(Json(input): Json<Value>) -> impl Int
         ],
         limit: Some(5),
     };
-    let mut found = chat_control::search(request, &std::collections::HashSet::new()).await;
+    // Bound the whole scan: external chat stores can be large, and the
+    // learning tool aborts after 15s. Return a clean empty sample with a
+    // warning instead of letting the caller's timeout surface as an error.
+    let mut found = match tokio::time::timeout(std::time::Duration::from_secs(10), chat_control::search(request, &std::collections::HashSet::new())).await {
+        Ok(found) => found,
+        Err(_) => chat_control::ChatSearchResponse {
+            results: Vec::new(),
+            warnings: vec!["chat preview search timed out".to_string()],
+        },
+    };
     let since = Utc::now().timestamp_millis() - 86_400_000;
     found.results.retain(|item| {
         item.updated_at >= since

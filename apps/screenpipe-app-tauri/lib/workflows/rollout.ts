@@ -3,10 +3,14 @@
 import { useFeatureFlagEnabled } from "posthog-js/react";
 import posthog from "posthog-js";
 import { localFetch } from "@/lib/api";
+import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
 
 export const WORKFLOWS_FLAG = "workflows";
 export function isWorkflowsRolloutEnabled(flag: unknown): boolean {
-  return flag === true;
+  // Dev builds (bun tauri dev, debug-dev binaries) treat the rollout as
+  // enabled: the PostHog flag is account-scoped and must not gate local
+  // development. Matches the native dev bypass (server_access_policy).
+  return flag === true || isDevBillingBypassEnabled();
 }
 export function useWorkflowsRolloutEnabled(): boolean {
   const flag = useFeatureFlagEnabled(WORKFLOWS_FLAG);

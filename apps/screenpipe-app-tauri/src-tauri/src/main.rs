@@ -1543,6 +1543,14 @@ async fn main() {
                 &store,
             );
 
+            // Debug builds enable the workflows rollout locally: the PostHog
+            // flag is account-scoped, and dev builds must not depend on it.
+            // Same rule as server_access_policy's dev bypass. The frontend
+            // rollout-sync keeps this grant refreshed while the app runs.
+            if cfg!(debug_assertions) {
+                screenpipe_core::workflows::pipeline::set_rollout_enabled(true);
+            }
+
             // Set Chinese HuggingFace mirror early — before any model downloads
             if store.recording.use_chinese_mirror {
                 std::env::set_var("HF_ENDPOINT", "https://hf-mirror.com");

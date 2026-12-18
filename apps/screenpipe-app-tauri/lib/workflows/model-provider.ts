@@ -17,6 +17,7 @@ export const supportsWorkflowPreset = (preset: AIPreset) =>
     "openai",
     "openai-chatgpt",
     "anthropic",
+    "mistral",
     "custom",
     "native-ollama",
     "pi",

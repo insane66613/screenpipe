@@ -8,10 +8,43 @@ use crate::{
     native_notification, native_shortcut_reminder, store::SettingsStore, window::ShowRewindWindow,
 };
 use tauri::{Emitter, Manager};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Global app handle stored so native action callbacks can emit events.
 static GLOBAL_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// Duplicate native shortcut actions arriving within this window are dropped.
+/// Windows can drop the low-level keyboard hooks (LowLevelHooksTimeout) and the
+/// watchdog reinstalls them; the reinstall has been observed to re-fire the
+/// pending hotkey, producing bursts of identical actions (e.g. 5x open_timeline
+/// in 8s). Each action queues a `run_on_main_thread` window show/creation, and a
+/// burst of those on a busy main thread is what Windows then reports as a hang.
+const ACTION_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+static LAST_ACTION: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+fn action_key(action: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    action.hash(&mut h);
+    h.finish()
+}
+
+fn should_dispatch_action_at(action: &str, now: std::time::Instant) -> bool {
+    let key = action_key(action);
+    let mut guard = LAST_ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_key, last_at)) = *guard {
+        if last_key == key && now.duration_since(last_at) < ACTION_COALESCE_WINDOW {
+            return false;
+        }
+    }
+    *guard = Some((key, now));
+    true
+}
+
+fn should_dispatch_action(action: &str) -> bool {
+    should_dispatch_action_at(action, std::time::Instant::now())
+}
 static STARRED_STATE_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 static NATIVE_TIMELINE_PLACEMENT_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -1419,6 +1452,13 @@ fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char
     let action = unsafe { std::ffi::CStr::from_ptr(action_ptr) }
         .to_string_lossy()
         .to_string();
+    if !should_dispatch_action(&action) {
+        debug!(
+            "native shortcut action '{}' coalesced (duplicate within {:?})",
+            action, ACTION_COALESCE_WINDOW
+        );
+        return;
+    }
     info!("native shortcut action: {}", action);
 
     // Notifications the pill rendered itself run the same dispatch as the
@@ -1636,10 +1676,28 @@ mod tests {
         artifact_request_from_notification_url, chat_prefill_payload_from_action,
         native_overlay_meeting_note_id, notification_copy_value, notification_deeplink_target,
         notification_source_url, parse_meeting_deeplink, parse_overlay_anchor,
-        resolve_timeline_event_target, start_meeting_join_screen_detail,
-        viewer_path_from_notification_url, SHORTCUT_OVERLAY_ANCHORS,
+        resolve_timeline_event_target, should_dispatch_action_at, start_meeting_join_screen_detail,
+        viewer_path_from_notification_url, ACTION_COALESCE_WINDOW, SHORTCUT_OVERLAY_ANCHORS,
     };
     use serde_json::json;
+
+    #[test]
+    fn duplicate_actions_within_coalesce_window_are_dropped() {
+        let t0 = std::time::Instant::now();
+        assert!(should_dispatch_action_at("open_timeline", t0));
+        // same action re-fired by a reinstalled low-level hook: dropped
+        assert!(!should_dispatch_action_at(
+            "open_timeline",
+            t0 + ACTION_COALESCE_WINDOW / 2
+        ));
+        // a different action is never coalesced
+        assert!(should_dispatch_action_at("open_chat", t0 + ACTION_COALESCE_WINDOW / 2));
+        // same action after the window: allowed again
+        assert!(should_dispatch_action_at(
+            "open_timeline",
+            t0 + ACTION_COALESCE_WINDOW + std::time::Duration::from_millis(1)
+        ));
+    }
 
     #[test]
     fn meeting_join_screen_detail_posts_authenticated_scope_and_reports_failures() {

@@ -233,6 +233,38 @@ static LAST_MENU_STATE: Lazy<Mutex<MenuState>> = Lazy::new(|| Mutex::new(MenuSta
 
 static MENU_REFRESH_REQUESTED: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
 
+/// Set while scheduling work onto the wry main thread keeps failing with
+/// "failed to send message to the webview" — i.e. the event loop/webview
+/// channel is gone (e.g. after the headless manager destroyed the webviews)
+/// while the process keeps running on its tokio runtimes. While set, the 5s
+/// tray menu poller stops scheduling main-thread work and only logs the state
+/// transition once, instead of error-spamming every tick. Recording is
+/// unaffected and must keep running.
+static MAIN_LOOP_UNREACHABLE: AtomicBool = AtomicBool::new(false);
+
+/// tauri-runtime reports a dead event loop/webview channel with this exact string.
+pub(crate) fn is_main_loop_unreachable_error(msg: &str) -> bool {
+    msg.contains("failed to send message to the webview")
+}
+
+/// Mark the main loop unreachable; logs once on the false→true transition.
+pub(crate) fn mark_main_loop_unreachable(msg: &str) {
+    if is_main_loop_unreachable_error(msg)
+        && !MAIN_LOOP_UNREACHABLE.swap(true, Ordering::SeqCst)
+    {
+        error!(
+            "tray: main event loop unreachable (webview gone); pausing tray menu main-thread updates until the UI is recreated — recording continues"
+        );
+    }
+}
+
+/// Clear the unreachable flag; logs once on the true→false transition.
+pub(crate) fn clear_main_loop_unreachable() {
+    if MAIN_LOOP_UNREACHABLE.swap(false, Ordering::SeqCst) {
+        info!("tray: main event loop reachable again; resumed tray menu updates");
+    }
+}
+
 /// Wake the existing updater for a language change. Keep menu installation on
 /// its normal safe path; never replace an open menu or recreate the tray icon.
 pub(crate) fn request_menu_refresh() {
@@ -2566,10 +2598,24 @@ async fn update_menu_if_needed(
                     );
                 }
             }) {
-                error!(
-                    "tray_menu_update: failed to schedule native install; will retry: {}",
-                    e
-                );
+                let msg = format!("{e}");
+                if is_main_loop_unreachable_error(&msg) {
+                    // Event loop/webview channel is gone (e.g. headless dormancy
+                    // destroyed the webviews). Don't spam every 5s; the poller
+                    // skips scheduling while MAIN_LOOP_UNREACHABLE is set.
+                    if MAIN_LOOP_UNREACHABLE.load(Ordering::SeqCst) {
+                        debug!("tray_menu_update: main loop still unreachable; skipping");
+                    } else {
+                        mark_main_loop_unreachable(&msg);
+                    }
+                } else {
+                    error!(
+                        "tray_menu_update: failed to schedule native install; will retry: {}",
+                        e
+                    );
+                }
+            } else {
+                clear_main_loop_unreachable();
             }
         }
     }
@@ -2609,14 +2655,25 @@ pub fn setup_tray_menu_updater(app: AppHandle, update_item: Option<&tauri::menu:
     let update_item = update_item.cloned();
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut ticks: u64 = 0;
         loop {
-            tokio::select! {
-                _ = interval.tick() => {},
-                _ = MENU_REFRESH_REQUESTED.notified() => {},
-            }
+            let explicit_refresh = tokio::select! {
+                _ = interval.tick() => false,
+                _ = MENU_REFRESH_REQUESTED.notified() => true,
+            };
+            ticks += 1;
             if QUIT_REQUESTED.load(Ordering::SeqCst) {
                 info!("Tray menu updater received quit request, shutting down.");
                 break;
+            }
+            // While the main event loop is unreachable there is no channel to
+            // schedule onto; only re-probe on an explicit refresh (e.g. the UI
+            // was recreated from the tray) or every ~30s, so we notice recovery.
+            if MAIN_LOOP_UNREACHABLE.load(Ordering::SeqCst)
+                && !explicit_refresh
+                && ticks % 6 != 0
+            {
+                continue;
             }
             if let Err(e) = update_menu_if_needed(&app, update_item.as_ref()).await {
                 let msg = format!("{:#}", e);
@@ -2642,6 +2699,17 @@ fn to_accelerator(shortcut: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_loop_unreachable_error_classification() {
+        assert!(is_main_loop_unreachable_error(
+            "runtime error: failed to send message to the webview"
+        ));
+        assert!(!is_main_loop_unreachable_error(
+            "runtime error: failed to send message to the main thread"
+        ));
+        assert!(!is_main_loop_unreachable_error("menu build failed"));
+    }
 
     #[test]
     fn stopped_capture_session_toggles_to_start() {

@@ -80,6 +80,8 @@ export default function GeneralSettings() {
     normalizeUserGoalCategory(settings.userGoalCategory) ??
     DEFAULT_USER_GOAL_CATEGORY;
   const autoUpdateRemotePolicy = getRemoteAutoUpdatePolicy(settings);
+  const appUpdatesDisabled =
+    process.env.NEXT_PUBLIC_SCREENPIPE_DISABLE_APP_UPDATES === "true";
   const autoUpdateForcedByRemote =
     enterpriseBuild.resolved &&
     !enterpriseBuild.isEnterprise &&
@@ -315,7 +317,9 @@ export default function GeneralSettings() {
                   <div>
                     <h3 className="text-sm font-medium text-foreground">Auto-update</h3>
                     <p className="text-xs text-muted-foreground">
-                      {autoUpdateForcedByRemote
+                      {appUpdatesDisabled
+                        ? gt("Automatic app updates are disabled for this build.")
+                        : autoUpdateForcedByRemote
                         ? gt("Required temporarily so this installation receives reliability fixes.")
                         : gt("Restart automatically when an update is downloaded. Off: a \"restart to update\" banner appears instead.")}
                     </p>
@@ -323,8 +327,8 @@ export default function GeneralSettings() {
                 </div>
                 <Switch
                   id="auto-update-toggle"
-                  checked={settings?.autoUpdate ?? true}
-                  disabled={autoUpdateForcedByRemote}
+                  checked={!appUpdatesDisabled && (settings?.autoUpdate ?? true)}
+                  disabled={appUpdatesDisabled || autoUpdateForcedByRemote}
                   onCheckedChange={(checked) =>
                     handleSettingsChange({ autoUpdate: checked })
                   }
@@ -384,7 +388,7 @@ export default function GeneralSettings() {
                   variant="outline"
                   size="sm"
                   onClick={handleCheckForUpdates}
-                  disabled={isCheckingForUpdate}
+                  disabled={appUpdatesDisabled || isCheckingForUpdate}
                   className="ml-4 h-8"
                 >
                   {isCheckingForUpdate ? gt("Checking...") : gt("Check now")}

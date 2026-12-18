@@ -2,7 +2,12 @@
 // https://screenpipe.com
 import type { WorkflowModelMode } from "@screenpipe/workflows-ui";
 import type { UsageStatus } from "@/lib/hooks/use-usage-status";
+import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
 export function workflowAccess(usage: UsageStatus | null, mode: WorkflowModelMode = "intelligent", customProvider = false) {
+  // Dev builds (debug-dev binaries, bun tauri dev) bypass the Business-plan
+  // gate for workflow discovery, matching the native cfg!(debug_assertions)
+  // bypass used for history/pipes caps. Release builds never bypass.
+  if (isDevBillingBypassEnabled()) return { state: "ready", message: "" } as const;
   // The gateway reports its privileged allowance as super_admin, not a billing tier.
   // Trust only the authenticated usage response; never infer this from local user settings.
   const plan = usage?.hosted_ai?.plan;

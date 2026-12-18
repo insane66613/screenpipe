@@ -417,12 +417,20 @@ pub(crate) fn refresh_history_access_policy(
 ) {
     policy.set_last_24_hours(history_access_restricted(
         crate::app_mode::for_settings(settings),
+        cfg!(debug_assertions),
         settings.is_free_or_unattributed_user(),
     ));
 }
 
-fn history_access_restricted(is_enterprise_build: bool, free_or_unattributed: bool) -> bool {
-    !is_enterprise_build && free_or_unattributed
+fn history_access_restricted(
+    is_enterprise_build: bool,
+    dev_bypass: bool,
+    free_or_unattributed: bool,
+) -> bool {
+    // Same rule as server_access_policy: debug builds bypass consumer billing
+    // while developing locally, but managed/enterprise deployments keep their
+    // policy authoritative in every build.
+    !is_enterprise_build && !dev_bypass && free_or_unattributed
 }
 
 fn capture_intended_now(wants_recording: &AtomicBool) -> bool {
@@ -2489,17 +2497,23 @@ mod history_access_tests {
 
     #[test]
     fn consumer_free_and_unattributed_accounts_are_restricted() {
-        assert!(history_access_restricted(false, true));
+        assert!(history_access_restricted(false, false, true));
     }
 
     #[test]
     fn verified_paid_consumer_is_unrestricted() {
-        assert!(!history_access_restricted(false, false));
+        assert!(!history_access_restricted(false, false, false));
     }
 
     #[test]
     fn enterprise_build_is_unrestricted_without_consumer_plan_truth() {
-        assert!(!history_access_restricted(true, true));
+        assert!(!history_access_restricted(true, false, true));
+    }
+
+    #[test]
+    fn debug_build_bypasses_consumer_history_limit() {
+        // Matches server_access_policy: dev builds are never billing-gated.
+        assert!(!history_access_restricted(false, true, true));
     }
 }
 

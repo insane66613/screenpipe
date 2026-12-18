@@ -1,7 +1,7 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({ flag: undefined as boolean | undefined, pathname: "/home", fetch: vi.fn(), connected: false }));
 vi.mock("@/lib/hooks/use-health-check", () => ({ useHealthCheck: () => ({health: state.connected ? {status:"healthy"} : null, isServerDown: !state.connected}) }));
 vi.mock("next/navigation", () => ({ usePathname: () => state.pathname }));
@@ -12,10 +12,23 @@ import { ProductSwitcher } from "./product-switcher";
 import { WorkflowsRolloutSync } from "./rollout-sync";
 import { isWorkflowsRolloutEnabled } from "@/lib/workflows/rollout";
 import { enableWorkflowTask, startWorkflowJob } from "@/lib/workflows/scheduled-discovery";
-beforeEach(() => { state.flag = undefined; state.connected = false; state.pathname = "/home"; state.fetch.mockReset().mockResolvedValue(new Response("{}")); });
+beforeEach(() => {
+  state.flag = undefined; state.connected = false; state.pathname = "/home"; state.fetch.mockReset().mockResolvedValue(new Response("{}"));
+  // The dev billing bypass must be off for the flag-gate tests — .env.local
+  // can enable it in a dev checkout.
+  vi.stubEnv("TAURI_ENV_DEBUG", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_E2E", "false");
+});
+afterEach(() => vi.unstubAllEnvs());
 it("fails closed until an explicit boolean true", () => {
   for (const flag of [undefined, null, false, "true", "test", 1]) expect(isWorkflowsRolloutEnabled(flag)).toBe(false);
   expect(isWorkflowsRolloutEnabled(true)).toBe(true);
+});
+
+it("treats the rollout as enabled in dev builds (billing bypass), matching the native dev bypass", () => {
+  vi.stubEnv("TAURI_ENV_DEBUG", "true");
+  for (const flag of [undefined, null, false, "true", "test", 1]) expect(isWorkflowsRolloutEnabled(flag)).toBe(true);
 });
 it("hides the switcher before flag resolution and on revocation", () => {
   const view = render(<ProductSwitcher mode="screenpipe" onChange={vi.fn()} />);

@@ -1158,6 +1158,16 @@ pub fn get_cloud_token() -> Option<String> {
 /// so one write here updates both readers on the next pipe run.
 #[tauri::command]
 #[specta::specta]
+/// Whether consumer paid-feature caps (e.g. the 2 custom-pipe limit) apply.
+/// `dev_bypass` is `cfg!(debug_assertions)` at call sites: debug builds bypass
+/// consumer billing while developing locally — same rule as
+/// `server_access_policy`'s dev bypass. Release builds never bypass.
+pub fn restrict_paid_local_features(restricts: bool, dev_bypass: bool) -> bool {
+    !dev_bypass && restricts
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn set_cloud_token(
     token: Option<String>,
     app: tauri::AppHandle,
@@ -1206,18 +1216,25 @@ pub async fn set_cloud_token(
     // already-running pipe manager before any fallible persistence.
     let settings = crate::store::SettingsStore::get(&app).ok().flatten();
     // Missing/corrupt settings are Unknown, never paid. Keep the non-destructive
-    // cap until positive paid truth is available.
-    let restrict_paid_features = settings
-        .as_ref()
-        .map(|settings| settings.restricts_paid_local_features())
-        .unwrap_or(true);
+    // cap until positive paid truth is available — except in debug builds,
+    // which bypass consumer paid-feature caps (same rule as
+    // server_access_policy's dev bypass).
+    let restrict_paid_features = restrict_paid_local_features(
+        settings
+            .as_ref()
+            .map(|settings| settings.restricts_paid_local_features())
+            .unwrap_or(true),
+        cfg!(debug_assertions),
+    );
     if let Some(settings) = settings.as_ref() {
         crate::recording::refresh_history_access_policy(&state.history_access, settings);
     } else {
         // Missing/corrupt settings are unattributed on consumer builds.
-        state
-            .history_access
-            .set_last_24_hours(!crate::app_mode::is_managed(&app));
+        // Debug builds bypass the consumer history limit (same rule as
+        // server_access_policy); managed deployments stay authoritative.
+        state.history_access.set_last_24_hours(
+            !crate::app_mode::is_managed(&app) && !cfg!(debug_assertions),
+        );
     }
     let pipe_manager = {
         let server = state.server.lock().await;

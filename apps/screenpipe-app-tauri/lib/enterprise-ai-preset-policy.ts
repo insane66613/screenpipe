@@ -8,6 +8,7 @@ export type EnterpriseAiPresetProvider =
   | "openai"
   | "openai-chatgpt"
   | "anthropic"
+  | "mistral"
   | "native-ollama"
   | "custom"
   | "screenpipe-cloud";
@@ -45,6 +46,7 @@ const VALID_PROVIDERS = new Set<EnterpriseAiPresetProvider>([
   "openai",
   "openai-chatgpt",
   "anthropic",
+  "mistral",
   "native-ollama",
   "custom",
   "screenpipe-cloud",

@@ -10,6 +10,9 @@ subagent: false
 history: false
 permissions:
   allow:
+    - Api(GET /mcp-servers)
+    - Api(GET /mcp-servers/*)
+    - Api(POST /mcp-servers/*)
     - Api(GET /workflows/context)
     - Api(GET /workflows/pipeline)
     - Api(POST /workflows/pipeline)

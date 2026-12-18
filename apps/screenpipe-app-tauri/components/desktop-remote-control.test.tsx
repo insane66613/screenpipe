@@ -282,6 +282,23 @@ describe("DesktopRemoteControl", () => {
     expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
   });
 
+  it("keeps auto-update off when the build disables app updates", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DISABLE_APP_UPDATES", "true");
+    try {
+      mocks.settings = { ...mocks.settings, autoUpdate: false };
+      mocks.payloads = {
+        "auto-update-control": { forceEnabled: true },
+      };
+
+      render(<DesktopRemoteControl enabled />);
+
+      await waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
+      expect(mocks.updateSettings.mock.calls[0][0]).not.toHaveProperty("autoUpdate");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("never applies the remote auto-update override to Enterprise builds", async () => {
     mocks.settings = { ...mocks.settings, autoUpdate: false };
     mocks.enterpriseBuildStatus = {

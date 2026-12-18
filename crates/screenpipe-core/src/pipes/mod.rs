@@ -2137,6 +2137,7 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
             "openai" => Some("openai"),
             "openai-chatgpt" => Some("openai-chatgpt"),
             "anthropic" => Some("anthropic"),
+            "mistral" => Some("mistral"),
             "custom" => Some("custom"), // custom uses openai-compatible API at a user-specified URL
             "acp" => Some("acp"),
             _ => None,

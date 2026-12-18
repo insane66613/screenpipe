@@ -21,6 +21,7 @@ export interface AIProviderCardProps {
     | "openai-chatgpt"
     | "native-ollama"
     | "anthropic"
+    | "mistral"
     | "custom"
     | "embedded"
     | "screenpipe-cloud"
@@ -122,6 +123,7 @@ export function AIProviderChoices({
     selectedProvider === "custom" ||
     selectedProvider === "openai-chatgpt" ||
     selectedProvider === "anthropic" ||
+    selectedProvider === "mistral" ||
     selectedProvider === "native-ollama" ||
     (selectedProvider === "acp" && selectedAcpAgentId === "custom");
   const [showAdvanced, setShowAdvanced] = useState(advancedSelected);
@@ -200,6 +202,15 @@ export function AIProviderChoices({
                 imageSrc="/images/claude-ai.svg"
                 selected={selectedProvider === "anthropic"}
                 onClick={() => onSelectProvider("anthropic")}
+              />
+
+              <AIProviderCard
+                type="mistral"
+                title={ui("Mistral")}
+                description={ui("Use Mistral models with a Mistral API key.")}
+                imageSrc="/images/custom.png"
+                selected={selectedProvider === "mistral"}
+                onClick={() => onSelectProvider("mistral")}
               />
 
               <AIProviderCard

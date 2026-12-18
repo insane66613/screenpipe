@@ -66,6 +66,7 @@ import {
 import { presentQuotaError } from "@/lib/chat/quota-errors";
 import { showChatWithPrefill } from "@/lib/chat-utils";
 import {
+  isDevBillingBypassEnabled,
   isFreeOrUnattributedUser,
   type AppUser,
 } from "@/lib/app-entitlement";
@@ -316,7 +317,9 @@ export function effectiveActivityRange(
 ): TimeRange | null {
   return effectiveActivityRangeForAccess(
     range,
-    !isEnterpriseBuild && isFreeOrUnattributedUser(user),
+    !isEnterpriseBuild &&
+      !isDevBillingBypassEnabled() &&
+      isFreeOrUnattributedUser(user),
     now,
   );
 }
@@ -1449,6 +1452,7 @@ export function ActivityLedger({
   const activityUser = settings.user as AppUser | null | undefined;
   const activityHistoryRestricted =
     !enterpriseBuild.isEnterprise &&
+    !isDevBillingBypassEnabled() &&
     isFreeOrUnattributedUser(activityUser);
   useEffect(() => {
     if (

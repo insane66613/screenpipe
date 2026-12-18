@@ -225,6 +225,19 @@ fn emit_agent_event(
     )
 }
 
+/// UI-bound emits fail with "failed to send message to the webview" when the
+/// headless manager has destroyed the webviews (or the event loop channel is
+/// gone) while the process keeps recording. That is a normal dormant state,
+/// not an error — the event is still kept on the internal bus, so only the
+/// missing UI delivery is logged, at debug level.
+pub(crate) fn log_ui_emit_failure(context: &str, e: &tauri::Error) {
+    if crate::tray::is_main_loop_unreachable_error(&format!("{e}")) {
+        debug!("{context}: UI webview unavailable, event kept on internal bus only ({e})");
+    } else {
+        error!("{context}: {e}");
+    }
+}
+
 fn flush_pending_text_delta(
     app: &tauri::AppHandle,
     session_id: &str,
@@ -2339,6 +2352,7 @@ async fn build_models_json_with_api_url(
             "openai-chatgpt" => "openai-chatgpt",
             "native-ollama" => "ollama",
             "anthropic" => "anthropic-byok",
+            "mistral" => "mistral",
             "custom" => "custom",
             _ => "", // screenpipe-cloud already added above
         };
@@ -2350,6 +2364,8 @@ async fn build_models_json_with_api_url(
                 "https://chatgpt.com/backend-api".to_string()
             } else if config.provider == "anthropic" && config.url.is_empty() {
                 "https://api.anthropic.com".to_string()
+            } else if config.provider == "mistral" && config.url.is_empty() {
+                "https://api.mistral.ai/v1".to_string()
             } else if config.provider == "openai" && config.url.is_empty() {
                 "https://api.openai.com/v1".to_string()
             } else {
@@ -2370,6 +2386,7 @@ async fn build_models_json_with_api_url(
                     "openai" => "$OPENAI_API_KEY".to_string(),
                     "openai-chatgpt" => "$OPENAI_CHATGPT_TOKEN".to_string(),
                     "anthropic" => "$ANTHROPIC_API_KEY".to_string(),
+                    "mistral" => "$MISTRAL_API_KEY".to_string(),
                     "custom" => "$CUSTOM_API_KEY".to_string(),
                     _ => "".to_string(),
                 };
@@ -2415,6 +2432,12 @@ async fn build_models_json_with_api_url(
                 let mut compat = serde_json::Map::new();
                 if requires_max_completion_tokens && wire_api == "openai-completions" {
                     compat.insert("maxTokensField".into(), json!("max_completion_tokens"));
+                }
+                if provider_name == "mistral" {
+                    // Mistral rejects the OpenAI-only `store` param with 422;
+                    // pi sends it when compat.supportsStore is true (the
+                    // openai-completions default).
+                    compat.insert("supportsStore".into(), json!(false));
                 }
                 if requires_openai_chat_tools_reasoning_none(&base_url, wire_api, &resolved_model) {
                     compat.insert("supportsReasoningEffort".into(), json!(true));
@@ -2815,6 +2838,7 @@ fn pi_registry_provider(provider: &str, url: &str) -> Result<&'static str, Strin
         "openai-chatgpt" => "openai-chatgpt",
         "native-ollama" => "ollama",
         "anthropic" => "anthropic-byok",
+        "mistral" => "mistral",
         // "custom" requires a valid URL; fall back to screenpipe cloud if missing
         "custom" if !url.is_empty() => "custom",
         "acp" => return Err(ACP_PRESET_WITHOUT_BACKEND.to_string()),
@@ -3707,6 +3731,9 @@ pub async fn pi_start_inner(
                     "anthropic" => {
                         cmd.env("ANTHROPIC_API_KEY", api_key);
                     }
+                    "mistral" => {
+                        cmd.env("MISTRAL_API_KEY", api_key);
+                    }
                     "custom" => {
                         cmd.env("CUSTOM_API_KEY", api_key);
                     }
@@ -4005,7 +4032,7 @@ pub async fn pi_start_inner(
                         // Stage 5 cleanup: legacy `pi_event` topic removed
                         // — every consumer now reads from `agent_event`.
                         if let Err(e) = emit_agent_event(&app_handle, &sid_clone, event) {
-                            error!("Failed to emit agent_event: {}", e);
+                            log_ui_emit_failure("Failed to emit agent_event", &e);
                         }
                     }
                 }
@@ -4113,11 +4140,11 @@ pub async fn pi_start_inner(
                         "event": event,
                     });
                     if let Err(e) = app_handle.emit("agent_event", &unified) {
-                        error!("Failed to emit agent_event from stderr: {}", e);
+                        log_ui_emit_failure("Failed to emit agent_event from stderr", &e);
                     }
                     let event_name = format!("pi_output:{}", sid_stderr);
                     if let Err(e) = app_handle.emit(&event_name, &line) {
-                        error!("Failed to emit pi_output from stderr: {}", e);
+                        log_ui_emit_failure("Failed to emit pi_output from stderr", &e);
                     }
                 } else {
                     // Not JSON — log as warn so Pi startup errors are visible
@@ -7843,6 +7870,14 @@ error: InstallFailed extracting tarball"#;
             pi_registry_provider("anthropic", "").unwrap(),
             "anthropic-byok"
         );
+        // mistral must resolve to its own registry provider, not the cloud
+        // fallback — otherwise pi_set_model looks up the model under
+        // "screenpipe" and fails with "Model not found".
+        assert_eq!(pi_registry_provider("mistral", "").unwrap(), "mistral");
+        assert_eq!(
+            pi_registry_provider("mistral", "https://api.mistral.ai/v1").unwrap(),
+            "mistral"
+        );
         assert_eq!(
             pi_registry_provider("custom", "http://localhost:11434/v1").unwrap(),
             "custom"
@@ -8043,6 +8078,7 @@ error: InstallFailed extracting tarball"#;
             ("openai", "openai-byok", "$OPENAI_API_KEY"),
             ("openai-chatgpt", "openai-chatgpt", "$OPENAI_CHATGPT_TOKEN"),
             ("anthropic", "anthropic-byok", "$ANTHROPIC_API_KEY"),
+            ("mistral", "mistral", "$MISTRAL_API_KEY"),
             ("custom", "custom", "$CUSTOM_API_KEY"),
         ] {
             let mut pc = make_provider_config(provider, "some-model");

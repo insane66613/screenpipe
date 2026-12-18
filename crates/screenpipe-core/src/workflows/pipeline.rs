@@ -42,16 +42,23 @@ pub fn task_at(path: &Path) -> Option<&str> {
 
 #[cfg(test)]
 pub fn admission(usage: &Value) -> Result<(), (&'static str, &'static str)> {
-    admission_for_model(usage, "auto")
+    admission_for_model(usage, "auto", false)
 }
-fn admission_for_model(usage: &Value, model: &str) -> Result<(), (&'static str, &'static str)> {
-    admission_for_provider(usage, model, "screenpipe")
+fn admission_for_model(usage: &Value, model: &str, dev_bypass: bool) -> Result<(), (&'static str, &'static str)> {
+    admission_for_provider(usage, model, "screenpipe", dev_bypass)
 }
 fn admission_for_provider(
     usage: &Value,
     model: &str,
     provider: &str,
+    dev_bypass: bool,
 ) -> Result<(), (&'static str, &'static str)> {
+    // Debug builds bypass the consumer Business-plan and allowance gates for
+    // workflow discovery, matching the frontend dev billing bypass and the
+    // history/pipes dev bypass. Release builds never bypass.
+    if dev_bypass {
+        return Ok(());
+    }
     let plan = usage
         .pointer("/hosted_ai/plan")
         .and_then(Value::as_str)
@@ -230,7 +237,7 @@ pub async fn check_admission_for_provider(
         .json()
         .await
         .map_err(|_| anyhow::anyhow!("workflow_usage_unavailable: Invalid allowance response."))?;
-    admission_for_provider(&value, model, provider).map_err(|(code, message)| {
+    admission_for_provider(&value, model, provider, cfg!(debug_assertions)).map_err(|(code, message)| {
         anyhow::anyhow!("{}", json!({"error":{"code":code,"message":message}}))
     })
 }
@@ -365,23 +372,23 @@ mod tests {
     fn custom_provider_ignores_hosted_allowance_but_requires_business() {
         let mut usage =
             json!({"hosted_ai":{"plan":"business"},"remaining":0,"cost_limit_reached":true});
-        assert!(admission_for_provider(&usage, "my-model", "custom").is_ok());
-        assert!(admission_for_provider(&usage, "my-model", "screenpipe").is_err());
+        assert!(admission_for_provider(&usage, "my-model", "custom", false).is_ok());
+        assert!(admission_for_provider(&usage, "my-model", "screenpipe", false).is_err());
         usage["hosted_ai"]["plan"] = json!("free");
-        assert!(admission_for_provider(&usage, "my-model", "custom").is_err());
-        assert!(admission_for_provider(&Value::Null, "my-model", "ollama").is_err());
+        assert!(admission_for_provider(&usage, "my-model", "custom", false).is_err());
+        assert!(admission_for_provider(&Value::Null, "my-model", "ollama", false).is_err());
     }
 
     #[test]
     fn private_model_ignores_paid_allowance_but_requires_business() {
         let mut usage =
             json!({"hosted_ai":{"plan":"business"},"remaining":0,"cost_limit_reached":true});
-        assert!(admission_for_model(&usage, super::super::model_choice::PRIVATE_MODEL).is_ok());
+        assert!(admission_for_model(&usage, super::super::model_choice::PRIVATE_MODEL, false).is_ok());
         assert!(admission(&usage).is_err());
         usage["hosted_ai"]["plan"] = json!("free");
-        assert!(admission_for_model(&usage, super::super::model_choice::PRIVATE_MODEL).is_err());
+        assert!(admission_for_model(&usage, super::super::model_choice::PRIVATE_MODEL, false).is_err());
         assert!(
-            admission_for_model(&Value::Null, super::super::model_choice::PRIVATE_MODEL).is_err()
+            admission_for_model(&Value::Null, super::super::model_choice::PRIVATE_MODEL, false).is_err()
         );
     }
     #[test]
@@ -431,5 +438,19 @@ mod tests {
         u["background_pipe_advisory"] = Value::Null;
         u["cost_limit_reached"] = Value::Null;
         assert_eq!(admission(&u).unwrap_err().0, "workflow_usage_unavailable");
+    }
+
+    #[test]
+    fn dev_bypass_grants_workflows_to_free_plans_and_exhausted_allowances() {
+        // Production passes cfg!(debug_assertions); the bypass must skip both
+        // the Business-plan gate and the hosted allowance gates.
+        let free = json!({"hosted_ai":{"plan":"free"},"remaining":100,"cost_limit_reached":false});
+        assert!(admission_for_provider(&free, "auto", "screenpipe", true).is_ok());
+        assert!(admission_for_model(&free, "auto", true).is_ok());
+        let exhausted = json!({"hosted_ai":{"plan":"free"},"remaining":0,"cost_limit_reached":true});
+        assert!(admission_for_provider(&exhausted, "auto", "screenpipe", true).is_ok());
+        assert!(admission_for_provider(&Value::Null, "auto", "screenpipe", true).is_ok());
+        // Without the bypass the same inputs stay gated.
+        assert_eq!(admission(&free).unwrap_err().0, "workflow_business_required");
     }
 }

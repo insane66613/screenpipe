@@ -4,6 +4,7 @@
 import { useHealthCheck } from "@/lib/hooks/use-health-check";
 import { useEffect } from "react";
 import { useFeatureFlagEnabled } from "posthog-js/react";
+import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
 import { syncWorkflowsRollout, WORKFLOWS_FLAG } from "@/lib/workflows/rollout";
 
 // Unresolved flags are not revocations. Any mounted window with a resolved
@@ -11,7 +12,11 @@ import { syncWorkflowsRollout, WORKFLOWS_FLAG } from "@/lib/workflows/rollout";
 export function WorkflowsRolloutSync() {
   const { health, isServerDown } = useHealthCheck();
   const backendReady = !!health && !isServerDown;
-  const enabled = useFeatureFlagEnabled(WORKFLOWS_FLAG);
+  const flag = useFeatureFlagEnabled(WORKFLOWS_FLAG);
+  // Dev builds sync the engine grant as enabled regardless of the account
+  // flag. Otherwise keep `undefined` (unresolved) as-is — an unresolved flag is
+  // not a revocation and must not be written to the engine.
+  const enabled = isDevBillingBypassEnabled() ? true : flag;
   useEffect(() => {
     if (typeof enabled !== "boolean" || process.env.NEXT_PUBLIC_SCREENPIPE_WEB_DEV === "mock") return;
     const controller = new AbortController();

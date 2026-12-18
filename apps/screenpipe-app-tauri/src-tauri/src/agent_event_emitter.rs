@@ -102,14 +102,14 @@ impl PipeAgentEventEmitter {
             self.flush_pending(&session_id, pending);
         }
         if let Err(e) = self.emit_agent_event(&session_id, execution_id, event) {
-            error!("Failed to emit pipe agent_event: {}", e);
+            crate::pi::log_ui_emit_failure("Failed to emit pipe agent_event", &e);
         }
     }
 
     fn flush_pending(&self, session_id: &str, mut pending: PendingPipeDelta) {
         set_assistant_delta(&mut pending.event, pending.delta);
         if let Err(e) = self.emit_agent_event(session_id, pending.execution_id, pending.event) {
-            error!("Failed to emit coalesced pipe agent_event: {}", e);
+            crate::pi::log_ui_emit_failure("Failed to emit coalesced pipe agent_event", &e);
         }
     }
 

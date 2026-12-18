@@ -30,6 +30,7 @@ use super::store_file::{read_store, write_store};
 pub enum Provider {
     OpenAi,
     Anthropic,
+    Mistral,
     NativeOllama,
     Custom,
     ScreenpipeCloud,
@@ -43,12 +44,13 @@ impl Provider {
         match s {
             "openai" => Ok(Provider::OpenAi),
             "anthropic" => Ok(Provider::Anthropic),
+            "mistral" => Ok(Provider::Mistral),
             "native-ollama" | "ollama" => Ok(Provider::NativeOllama),
             "custom" => Ok(Provider::Custom),
             "screenpipe-cloud" | "pi" => Ok(Provider::ScreenpipeCloud),
             "openai-chatgpt" => Ok(Provider::OpenAiChatGpt),
             other => bail!(
-                "unknown provider '{}'. Valid: openai, anthropic, native-ollama, custom, screenpipe-cloud",
+                "unknown provider '{}'. Valid: openai, anthropic, mistral, native-ollama, custom, screenpipe-cloud",
                 other
             ),
         }
@@ -58,6 +60,7 @@ impl Provider {
         match self {
             Provider::OpenAi => "openai",
             Provider::Anthropic => "anthropic",
+            Provider::Mistral => "mistral",
             Provider::NativeOllama => "native-ollama",
             Provider::Custom => "custom",
             Provider::ScreenpipeCloud => "screenpipe-cloud",
@@ -70,7 +73,7 @@ impl Provider {
     }
 
     fn requires_api_key(self) -> bool {
-        matches!(self, Provider::OpenAi | Provider::Anthropic)
+        matches!(self, Provider::OpenAi | Provider::Anthropic | Provider::Mistral)
     }
 
     fn forbids_url(self) -> bool {
@@ -192,6 +195,14 @@ fn validate_api_key_shape(provider: Provider, key: &str) -> Result<()> {
                 bail!(
                     "anthropic api keys start with 'sk-ant-' (got prefix '{}')",
                     &key[..key.len().min(8)]
+                );
+            }
+        }
+        Provider::Mistral => {
+            if !key.starts_with("mstrl-") {
+                bail!(
+                    "mistral api keys start with 'mstrl-' (got prefix '{}')",
+                    &key[..key.len().min(6)]
                 );
             }
         }

@@ -9,6 +9,7 @@ import {
   selectableAcpAdapters,
   type AcpAdapterInfo,
 } from "@/lib/utils/preset-appearance";
+import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
 
 export const ACP_AGENTS_FLAG = "acp_agents";
 
@@ -23,9 +24,12 @@ export const ACP_AGENTS_FLAG = "acp_agents";
  */
 const E2E_BUILD = process.env.NEXT_PUBLIC_SCREENPIPE_E2E === "true";
 
-/** ACP stays hidden until PostHog explicitly assigns the rollout flag. */
+/** ACP stays hidden until PostHog explicitly assigns the rollout flag.
+ * Dev builds (bun tauri dev, debug-dev binaries) treat the rollout as enabled:
+ * the PostHog flag is account-scoped and must not gate local development —
+ * same rule as the native dev bypass (server_access_policy). */
 export function isAcpRolloutEnabled(flag: boolean | undefined): boolean {
-  return flag === true;
+  return flag === true || isDevBillingBypassEnabled();
 }
 
 /**

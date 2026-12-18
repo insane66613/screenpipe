@@ -14,7 +14,11 @@ import {
 } from "@tauri-apps/plugin-fs";
 import { join } from "@tauri-apps/api/path";
 import { commands } from "@/lib/utils/tauri";
-import { isFreeOrUnattributedUser, type AppUser } from "@/lib/app-entitlement";
+import {
+  isDevBillingBypassEnabled,
+  isFreeOrUnattributedUser,
+  type AppUser,
+} from "@/lib/app-entitlement";
 
 const CACHE_FILENAME = "timeline_cache.json";
 const MAX_CACHED_FRAMES = 200; // Keep last 200 frames for instant load
@@ -43,6 +47,11 @@ export function shouldRestrictTimelineHistory(
   user: AppUser | null | undefined,
   isEnterpriseBuild: boolean,
 ): boolean {
+  // Dev builds (bun tauri dev, debug-dev binaries) bypass consumer billing
+  // everywhere else via isDevBillingBypassEnabled; the history window must
+  // match, otherwise the timeline calendar clamps to 24h while the rest of
+  // the app is ungated. Matches the native server_access_policy dev bypass.
+  if (isDevBillingBypassEnabled()) return false;
   return !isEnterpriseBuild && isFreeOrUnattributedUser(user);
 }
 

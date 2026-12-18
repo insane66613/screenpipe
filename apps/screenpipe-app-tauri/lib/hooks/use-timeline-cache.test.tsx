@@ -124,9 +124,17 @@ describe("timeline cache history access", () => {
     vi.useFakeTimers();
     vi.setSystemTime(nowMs);
     fs.exists.mockResolvedValue(true);
+    // The dev billing bypass must be off for the restricted-path tests —
+    // .env.local can enable it in a dev checkout.
+    vi.stubEnv("TAURI_ENV_DEBUG", "false");
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_E2E", "false");
   });
 
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
 
   it("keeps only the inclusive latest 24 hours for free or unattributed users", () => {
     expect(
@@ -149,6 +157,13 @@ describe("timeline cache history access", () => {
     expect(shouldRestrictTimelineHistory(undefined, true)).toBe(false);
     expect(shouldRestrictTimelineHistory(undefined, false)).toBe(true);
     expect(shouldRestrictTimelineHistory(paidUser(nowMs), false)).toBe(false);
+  });
+
+  it("does not restrict history in dev builds (billing bypass), matching the native dev bypass", () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    expect(shouldRestrictTimelineHistory(undefined, false)).toBe(false);
+    // enterprise builds stay unrestricted regardless
+    expect(shouldRestrictTimelineHistory(undefined, true)).toBe(false);
   });
 
   it("uses the backend policy when a detached timeline window has no local restriction", async () => {

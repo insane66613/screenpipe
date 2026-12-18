@@ -4,13 +4,17 @@
 
 import { useFeatureFlagEnabled } from "posthog-js/react";
 
+import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
+
 export const EXPERIMENTAL_FEATURES_FLAG = "experimental";
 
-/** Experimental product surfaces stay off until PostHog explicitly opts in. */
+/** Experimental product surfaces stay off until PostHog explicitly opts in.
+ * Dev builds treat them as enabled — the flag is account-scoped and must not
+ * gate local development (same rule as the native dev bypass). */
 export function isExperimentalFeaturesEnabled(
   flag: boolean | undefined,
 ): boolean {
-  return flag === true;
+  return flag === true || isDevBillingBypassEnabled();
 }
 
 /** Single rollout gate shared by every experimental navigation entry point. */

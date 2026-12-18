@@ -68,6 +68,7 @@ export function DesktopRemoteControl({ enabled }: { enabled: boolean }) {
   const { settings, updateSettings, isSettingsLoaded } = useSettings();
   const enterpriseBuild = useEnterpriseBuildStatus();
   const allowRemoteAutoUpdate =
+    process.env.NEXT_PUBLIC_SCREENPIPE_DISABLE_APP_UPDATES !== "true" &&
     enterpriseBuild.resolved && !enterpriseBuild.isEnterprise;
   const settingsRef = useRef(settings);
   const updateSettingsRef = useRef(updateSettings);

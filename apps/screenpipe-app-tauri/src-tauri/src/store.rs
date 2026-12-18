@@ -1743,6 +1743,8 @@ pub enum AIProviderType {
     Pi,
     #[serde(rename = "anthropic")]
     Anthropic,
+    #[serde(rename = "mistral")]
+    Mistral,
 }
 
 #[derive(Serialize, Deserialize, Type, Clone, Default)]
@@ -1951,6 +1953,22 @@ pub(crate) enum LocalPlanPolicy {
     VerifiedFree,
     VerifiedPaid,
     Unknown,
+}
+
+/// Consumer free/unknown plans cap custom (non-template) pipes at 2; verified
+/// paid plans are unlimited. `dev_bypass` is `cfg!(debug_assertions)` at call
+/// sites — debug builds bypass the cap while developing locally, same rule as
+/// `server_access_policy`'s dev bypass. Enterprise/managed builds never reach
+/// this cap: their policy stays authoritative in every build.
+fn pipe_cap_for_plan(plan: LocalPlanPolicy, dev_bypass: bool) -> Option<usize> {
+    if dev_bypass {
+        return None;
+    }
+    match plan {
+        // Unknown must never inherit paid/unlimited behavior.
+        LocalPlanPolicy::VerifiedFree | LocalPlanPolicy::Unknown => Some(2),
+        LocalPlanPolicy::VerifiedPaid => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
@@ -2297,6 +2315,7 @@ impl SettingsStore {
                 "opencode",
                 "pi",
                 "anthropic",
+                "mistral",
             ];
             if let Some(presets) = obj.get_mut("aiPresets") {
                 if let Some(arr) = presets.as_array_mut() {
@@ -2529,16 +2548,8 @@ impl SettingsStore {
         {
             config.port = p;
         }
-        match self.local_plan_policy() {
-            LocalPlanPolicy::VerifiedFree => {
-                config.max_non_template_pipes = Some(2);
-            }
-            LocalPlanPolicy::Unknown => {
-                // Unknown must never inherit paid/unlimited behavior.
-                config.max_non_template_pipes = Some(2);
-            }
-            LocalPlanPolicy::VerifiedPaid => {}
-        }
+        config.max_non_template_pipes =
+            pipe_cap_for_plan(self.local_plan_policy(), cfg!(debug_assertions));
         config
     }
 
@@ -4090,8 +4101,10 @@ mod tests {
 
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::VerifiedFree);
         assert!(store.is_free_or_unattributed_user());
-        let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(
+            pipe_cap_for_plan(store.local_plan_policy(), false),
+            Some(2)
+        );
     }
 
     #[test]
@@ -4118,8 +4131,10 @@ mod tests {
         }));
         assert_eq!(lifetime.local_plan_policy(), LocalPlanPolicy::VerifiedPaid);
         assert!(!lifetime.is_free_or_unattributed_user());
-        let config = lifetime.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, None);
+        assert_eq!(
+            pipe_cap_for_plan(lifetime.local_plan_policy(), false),
+            None
+        );
     }
 
     #[test]
@@ -4139,8 +4154,10 @@ mod tests {
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::Unknown);
         assert!(store.is_free_or_unattributed_user());
         assert!(store.restricts_paid_local_features());
-        let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(
+            pipe_cap_for_plan(store.local_plan_policy(), false),
+            Some(2)
+        );
     }
 
     #[test]
@@ -4148,8 +4165,22 @@ mod tests {
         let store = SettingsStore::default();
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::Unknown);
         assert!(store.restricts_paid_local_features());
-        let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(
+            pipe_cap_for_plan(store.local_plan_policy(), false),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn debug_build_bypasses_the_consumer_pipe_cap() {
+        // Matches server_access_policy: dev builds are never billing-gated.
+        for plan in [
+            LocalPlanPolicy::VerifiedFree,
+            LocalPlanPolicy::Unknown,
+            LocalPlanPolicy::VerifiedPaid,
+        ] {
+            assert_eq!(pipe_cap_for_plan(plan, true), None);
+        }
     }
 
     #[test]
@@ -4257,8 +4288,10 @@ mod tests {
             assert_eq!(store.local_plan_policy(), LocalPlanPolicy::VerifiedPaid);
             assert!(!store.restricts_paid_local_features());
             assert!(!store.requires_enterprise_app_for_consumer());
-            let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-            assert_eq!(config.max_non_template_pipes, None);
+            assert_eq!(
+                pipe_cap_for_plan(store.local_plan_policy(), false),
+                None
+            );
         }
     }
 

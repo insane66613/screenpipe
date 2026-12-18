@@ -1,8 +1,18 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { workflowAccess } from "./access";
 const usage = (patch = {}) => ({ hosted_ai:{plan:"business"}, remaining:100, cost_limit_reached:false, ...patch } as any);
+
+beforeEach(() => {
+  // The dev billing bypass must be off for the release-path tests —
+  // .env.local can enable it in a dev checkout.
+  vi.stubEnv("TAURI_ENV_DEBUG", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_E2E", "false");
+});
+
+afterEach(() => vi.unstubAllEnvs());
 it("gates only discovery and distinguishes unknown access from an upgrade", () => {
   expect(workflowAccess(null).state).toBe("unavailable");
   expect(workflowAccess(usage({hosted_ai:{plan:"basic"}})).state).toBe("upgrade");
@@ -44,4 +54,11 @@ it("custom provider bypasses hosted allowance without bypassing Business entitle
   expect(workflowAccess(exhausted, "preset:Hosted preset", false).state).toBe("paused");
   expect(workflowAccess(usage({ hosted_ai: { plan: "free" } }), "preset:Own API", true).state).toBe("upgrade");
   expect(workflowAccess(null, "preset:Own API", true).state).toBe("unavailable");
+});
+
+it("grants workflows to any plan in dev builds (billing bypass), matching the native dev bypass", () => {
+  vi.stubEnv("TAURI_ENV_DEBUG", "true");
+  expect(workflowAccess(usage({ hosted_ai: { plan: "free" } })).state).toBe("ready");
+  expect(workflowAccess(null).state).toBe("ready");
+  expect(workflowAccess(usage({ remaining: 0, cost_limit_reached: true })).state).toBe("ready");
 });

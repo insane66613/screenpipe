@@ -4,13 +4,17 @@
 
 import { useFeatureFlagEnabled } from "posthog-js/react";
 
+import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
+
 export const CLOUD_AGENT_RUNNER_FLAG = "cloud_agent_runner";
 
-/** Cloud-agent scheduled tasks stay hidden until PostHog explicitly enables them. */
+/** Cloud-agent scheduled tasks stay hidden until PostHog explicitly enables
+ * them. Dev builds treat the rollout as enabled — the flag is account-scoped
+ * and must not gate local development (same rule as the native dev bypass). */
 export function isCloudAgentRunnerRolloutEnabled(
   flag: boolean | undefined,
 ): boolean {
-  return flag === true;
+  return flag === true || isDevBillingBypassEnabled();
 }
 
 export function useCloudAgentRunnerRolloutEnabled(): boolean {

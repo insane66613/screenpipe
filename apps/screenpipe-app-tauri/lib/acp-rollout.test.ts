@@ -4,9 +4,18 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { filterAcpPresets, isAcpRolloutEnabled } from "./acp-rollout";
 import { selectableAcpAdapters } from "./utils/preset-appearance";
+
+// The dev billing bypass must be off for the release-path assertions —
+// .env.local can enable it in a dev checkout.
+beforeEach(() => {
+  vi.stubEnv("TAURI_ENV_DEBUG", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+  vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_E2E", "false");
+});
+afterEach(() => vi.unstubAllEnvs());
 
 // The rollout hook is about the gate, not about PostHog: pin the flag to
 // unresolved (what an offline or opted-out client actually reports) so the
@@ -85,6 +94,13 @@ describe("ACP rollout", () => {
   it("fails closed while PostHog is unresolved or disabled", () => {
     expect(isAcpRolloutEnabled(undefined)).toBe(false);
     expect(isAcpRolloutEnabled(false)).toBe(false);
+    expect(isAcpRolloutEnabled(true)).toBe(true);
+  });
+
+  it("treats the rollout as enabled in dev builds (billing bypass), matching the native dev bypass", () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    expect(isAcpRolloutEnabled(undefined)).toBe(true);
+    expect(isAcpRolloutEnabled(false)).toBe(true);
     expect(isAcpRolloutEnabled(true)).toBe(true);
   });
 

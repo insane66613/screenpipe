@@ -15,6 +15,9 @@ permissions:
   allow:
     - Api(GET /workflows/context)
     - Api(GET /workflows/workspace)
+    - Api(GET /mcp-servers)
+    - Api(GET /mcp-servers/*)
+    - Api(POST /mcp-servers/*)
     - Api(POST /workflows/workspace)
     - Api(GET /activity-summary)
     - Api(GET /search)
