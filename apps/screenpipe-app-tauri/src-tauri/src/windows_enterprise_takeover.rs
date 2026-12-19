@@ -26,7 +26,6 @@ static ENTERPRISE_PRESENCE: OnceLock<OwnedHandle> = OnceLock::new();
 
 /// Hand a legacy ordinary Enterprise launch to the registered current-user
 /// installation before either process can publish presence or open app state.
-#[cfg(feature = "enterprise-build")]
 pub(crate) fn handoff_to_registered_user_install(arguments: &[String]) -> Result<bool, String> {
     let result = handoff_to_registered_user_install_inner(arguments);
     if let Err(cause) = &result {
@@ -39,12 +38,12 @@ pub(crate) fn handoff_to_registered_user_install(arguments: &[String]) -> Result
     result
 }
 
-#[cfg(feature = "enterprise-build")]
 fn handoff_to_registered_user_install_inner(arguments: &[String]) -> Result<bool, String> {
-    // Persistent Enterprise is owned by its protected supervisor and managed
-    // updater. Its marker identifies this exact executable; an unrelated HKCU
-    // ordinary registration must never redirect it out of that ownership path.
-    if crate::enterprise_persistence::installed() {
+    // Persistent Enterprise is owned by its protected supervisor, and explicit
+    // system-level installs are owned by the dormant ScreenpipeUpdater service.
+    // Their markers identify this exact executable; an unrelated HKCU ordinary
+    // registration must never redirect it out of that ownership path.
+    if crate::enterprise_persistence::installed() || crate::machine_updater::installed() {
         return Ok(false);
     }
     let registered_exe = match registered_user_enterprise_executable() {
@@ -217,7 +216,6 @@ fn presence_name(control_port: u16, api_port: u16) -> String {
 /// The kernel releases the marker when the process truly exits, including on a
 /// crash, so Consumer cannot mistake a stale file or unhealthy HTTP endpoint
 /// for a live Enterprise instance.
-#[cfg(feature = "enterprise-build")]
 pub(crate) fn publish_enterprise_presence(control_port: u16, api_port: u16) -> Result<(), String> {
     use windows::core::HSTRING;
     use windows::Win32::System::Threading::CreateMutexW;
@@ -242,7 +240,6 @@ pub(crate) fn publish_enterprise_presence(control_port: u16, api_port: u16) -> R
 }
 
 /// Consumer must stop while the Enterprise build owns its session marker.
-#[cfg(not(feature = "enterprise-build"))]
 pub(crate) async fn enterprise_is_present(
     control_port: u16,
     api_port: u16,
@@ -461,7 +458,7 @@ fn process_executable(pid: u32) -> Result<PathBuf, String> {
     )?))
 }
 
-fn executable_product_name(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn executable_product_name(path: &Path) -> Result<Option<String>, String> {
     use std::ffi::c_void;
 
     #[link(name = "version")]
@@ -553,15 +550,17 @@ fn executable_product_name(path: &Path) -> Result<Option<String>, String> {
     if product_len == 0 || product.is_null() {
         return Ok(None);
     }
-    let product = unsafe {
-        std::slice::from_raw_parts(
-            product.cast::<u16>(),
-            product_len.saturating_sub(1) as usize,
-        )
+    let raw = unsafe {
+        std::slice::from_raw_parts(product.cast::<u16>(), product_len as usize)
     };
-    String::from_utf16(product)
+    decode_pe_utf16_string(raw)
         .map(Some)
         .map_err(|error| format!("{} has an invalid ProductName: {error}", path.display()))
+}
+
+fn decode_pe_utf16_string(raw: &[u16]) -> Result<String, std::string::FromUtf16Error> {
+    let nul_pos = raw.iter().position(|&unit| unit == 0).unwrap_or(raw.len());
+    String::from_utf16(&raw[..nul_pos])
 }
 
 pub(crate) fn is_takeover_log(name: &str) -> bool {
@@ -600,7 +599,6 @@ impl EarlyControlListener {
     pub(crate) fn into_inner(self) -> std::net::TcpListener { self.0 }
 }
 
-#[cfg(feature = "enterprise-build")]
 pub(crate) async fn reserve_registered_user_control_listener(
     port: u16,
     api_port: u16,
@@ -612,7 +610,6 @@ pub(crate) async fn reserve_registered_user_control_listener(
     result
 }
 
-#[cfg(feature = "enterprise-build")]
 async fn reserve_registered_user_control_listener_inner(
     port: u16,
     api_port: u16,
@@ -666,7 +663,6 @@ async fn reserve_registered_user_control_listener_inner(
     Ok(Some(EarlyControlListener(listener)))
 }
 
-#[cfg(feature = "enterprise-build")]
 async fn quiesce_pre_ready_legacy_processes(registered_exe: &Path) -> Result<(), String> {
     let allowed_dirs = legacy_install_directories(registered_exe)?;
     let mut system = System::new_all();
@@ -738,7 +734,6 @@ async fn quiesce_pre_ready_legacy_processes(registered_exe: &Path) -> Result<(),
     Ok(())
 }
 
-#[cfg(feature = "enterprise-build")]
 fn legacy_install_directories(registered_exe: &Path) -> Result<Vec<PathBuf>, String> {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -1626,5 +1621,16 @@ mod tests {
         assert!(report.contains("consumer_blocked"));
         assert!(report.contains("consumer_start_aborted"));
         assert!(!report.contains("private@example.com"));
+    }
+
+    #[test]
+    fn decode_pe_utf16_string_strips_word_aligned_trailing_nuls() {
+        let single_nul: Vec<u16> = "screenpipe enterprise".encode_utf16().chain([0]).collect();
+        let double_nul: Vec<u16> = "screenpipe".encode_utf16().chain([0, 0]).collect();
+        assert_eq!(
+            decode_pe_utf16_string(&single_nul).unwrap(),
+            "screenpipe enterprise"
+        );
+        assert_eq!(decode_pe_utf16_string(&double_nul).unwrap(), "screenpipe");
     }
 }

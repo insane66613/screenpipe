@@ -432,17 +432,8 @@ if ($config.ingest_url) {
 }
 $policy = Invoke-RestMethod -Method Get -Uri $policyUrl -Headers $headers -TimeoutSec 15
 $mode = $policy.appUpdatePolicy.mode
-if (-not $mode) { $mode = $policy.lockedSettings.app_update_policy.mode }
-$mode = ([string]$mode).ToLowerInvariant()
-$managed = $false
-$configuredManager = ([string]$config.update_manager).ToLowerInvariant()
-if (-not $configuredManager -and $userConfig) { $configuredManager = ([string]$userConfig.update_manager).ToLowerInvariant() }
-if ($configuredManager -in @('mdm', 'intune', 'jamf', 'workspace_one')) { $managed = $true }
-$registry = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\screenpipe' -ErrorAction SilentlyContinue
-if (([string]$registry.UpdateManager).ToLowerInvariant() -in @('mdm', 'intune', 'jamf', 'workspace_one')) { $managed = $true }
-if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\IntuneManagementExtension') { $managed = $true }
-if (Test-Path -LiteralPath 'C:\Program Files (x86)\Microsoft Intune Management Extension\Microsoft.Management.Services.IntuneWindowsAgent.exe') { $managed = $true }
-if ($mode -eq 'manual' -or $mode -eq 'mdm' -or ($mode -eq 'auto_detect' -and $managed)) { exit 24 }
+if ($null -eq $policy.appUpdatePolicy) { $mode = $policy.lockedSettings.app_update_policy.mode }
+if ($mode -isnot [string] -or $mode -cne 'screenpipe') { exit 24 }
 $current = (Get-Item -LiteralPath $env:SCREENPIPE_PERSISTENCE_APP).VersionInfo.ProductVersion
 if (-not $current) { exit 21 }
 $current = ([string]$current).Split('+')[0]
@@ -806,6 +797,8 @@ fn watch_update_guard_watchdog(guard_pid: u32, guard_created: u64) -> Result<()>
 }
 
 // Returns true once the accepted transaction has reached a terminal state.
+// Retire the transaction before starting the installed service. A service
+// that sees the guard still owns a transaction will acknowledge it and stop.
 // Only the guard calls this, after every process in the installer job has
 // exited, so restore/finalization and another installer can never race a live
 // launcher or extractor descendant.
@@ -2026,10 +2019,21 @@ fn prepare_upgrade() -> Result<()> {
 }
 
 pub fn remove_persistence() -> Result<()> {
+    let current = env::current_exe()?;
+    let expected_app = current
+        .parent()
+        .ok_or("removal tool has no installation directory")?
+        .join(APP_EXE);
+    let program_data = env::var_os("ProgramData").ok_or("ProgramData is unavailable")?;
+    let persistence_owner = fs::read_to_string(marker_path(Path::new(&program_data)))
+        .ok()
+        .is_some_and(|owner| path_eq(Path::new(owner.trim()), &expected_app));
+    if !persistence_owner {
+        return Err("this installation does not own the persistence service registration".into());
+    }
     remove_marker()?;
     remove_service()?;
 
-    let current = env::current_exe()?;
     let install_dir = current
         .parent()
         .ok_or("removal tool has no installation directory")?;

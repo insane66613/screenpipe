@@ -70,8 +70,46 @@ mod tests {
         persist_recovered_enterprise_device_config, read_enterprise_config_from_path,
         notification_belongs_to_overlay, recovery_anchor_license_key, save_enterprise_team_config,
         scan_chat_entries_by_mtime, shortcut_overlay_hidden_by_choice,
-        should_resume_snoozed_overlay, EnterpriseFileConfig, RecoveredEnterpriseDeviceConfig,
+        should_resume_snoozed_overlay, suppress_shortcut_overlay_for_policy, EnterpriseFileConfig,
+        RecoveredEnterpriseDeviceConfig,
     };
+
+    #[test]
+    fn shortcut_reminder_uses_boot_config_for_both_sockets() {
+        let settings = crate::store::SettingsStore::default();
+        for (api_key, suffix) in [
+            (Some("fixture/+?".to_owned()), "?token=fixture%2F%2B%3F"),
+            (None, ""),
+        ] {
+            let context = crate::recording::LocalApiContext {
+                port: 3041,
+                api_key,
+            };
+            let payload = super::native_shortcut_reminder_payload(&settings, context);
+            assert_eq!(
+                payload["metrics_ws_url"],
+                format!("ws://127.0.0.1:3041/ws/metrics{suffix}")
+            );
+            assert_eq!(
+                payload["events_ws_url"],
+                format!("ws://127.0.0.1:3041/ws/meeting-overlay{suffix}")
+            );
+        }
+    }
+
+    #[test]
+    fn simplified_ui_cache_round_trips_without_becoming_fully_hidden() {
+        let mut json = serde_json::json!({"hide_app": true, "org": "example"}).as_object().unwrap().clone();
+        super::update_enterprise_ui_cache(&mut json, true, true);
+        assert_eq!(json["ui_mode"], "simplified");
+        assert_eq!(json["hide_app"], false);
+        assert_eq!(json["org"], "example");
+        super::update_enterprise_ui_cache(&mut json, true, false);
+        assert!(!json.contains_key("ui_mode"));
+        assert_eq!(json["hide_app"], true);
+        super::update_enterprise_ui_cache(&mut json, false, false);
+        assert_eq!(json["hide_app"], false);
+    }
 
     #[test]
     fn shortcut_reminder_star_hint_tracks_registered_settings() {
@@ -150,6 +188,15 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_overlay_respects_app_visibility_policy() {
+        assert!(suppress_shortcut_overlay_for_policy(true, false, false));
+        assert!(!suppress_shortcut_overlay_for_policy(false, false, false));
+        assert!(suppress_shortcut_overlay_for_policy(false, true, false));
+        assert!(!suppress_shortcut_overlay_for_policy(true, true, true));
+        assert!(!suppress_shortcut_overlay_for_policy(true, false, true));
+    }
+
+    #[test]
     fn only_the_matching_expired_snooze_may_restore_the_overlay() {
         assert!(should_resume_snoozed_overlay(true, Some(100), 100, 100));
         assert!(!should_resume_snoozed_overlay(false, Some(100), 100, 100));
@@ -166,6 +213,88 @@ mod tests {
         assert!(!notification_belongs_to_overlay(Some("capture_stall")));
         assert!(!notification_belongs_to_overlay(Some("pipe")));
         assert!(!notification_belongs_to_overlay(None));
+    }
+
+    #[test]
+    fn personal_account_switch_only_removes_requested_sign_in_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enterprise.json");
+        let db = dir.path().join("db.sqlite");
+        std::fs::write(&db, b"local history").unwrap();
+        let mut fields = serde_json::json!({"license_key": "test-key"});
+        fields["leave_workspace_on_restart"] = true.into();
+        let check = |fields: &serde_json::Value, allowed: bool, remains: bool| {
+            std::fs::write(&path, serde_json::to_vec(fields).unwrap()).unwrap();
+            super::finish_workspace_switch_at(&path, || allowed).unwrap();
+            assert_eq!(path.exists(), remains);
+        };
+        check(&fields, true, true); // Unattributed legacy or provisioned configuration.
+        fields["sign_in_enrollment"] = enterprise_license_key_sha256("old-key").into();
+        check(&fields, true, true);
+        fields["sign_in_enrollment"] = enterprise_license_key_sha256("test-key").into();
+        check(&fields, false, true); // A deployment source was added after sign-out.
+        fields["leave_workspace_on_restart"] = false.into();
+        check(&fields, true, true);
+        fields["leave_workspace_on_restart"] = true.into();
+        check(&fields, true, false);
+        super::finish_workspace_switch_at(&path, || true).unwrap();
+        assert_eq!(std::fs::read(db).unwrap(), b"local history");
+    }
+
+    #[cfg(not(feature = "enterprise-build"))]
+    #[test]
+    fn personal_account_switch_survives_a_process_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        for step in ["enroll", "protected", "restart", "again", "url-only"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "commands::tests::personal_account_switch_process_probe", "--ignored"])
+                .env("SCREENPIPE_DATA_DIR", dir.path())
+                .env("SCREENPIPE_SWITCH_TEST_STEP", step)
+                .env_remove("SCREENPIPE_ENTERPRISE_INGEST_URL")
+                .env_remove("SCREENPIPE_ENTERPRISE_LICENSE_KEY");
+            if step == "protected" {
+                command.env("SCREENPIPE_ENTERPRISE_LICENSE_KEY", "fixture-deployment-key");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{step}: {}", String::from_utf8_lossy(&output.stdout));
+        }
+    }
+
+    #[test]
+    #[ignore = "driven by personal_account_switch_survives_a_process_restart"]
+    fn personal_account_switch_process_probe() {
+        let Ok(step) = std::env::var("SCREENPIPE_SWITCH_TEST_STEP") else { return; };
+        let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+        match step.as_str() {
+            "enroll" => {
+                super::persist_sign_in_enrollment("fixture-workspace-key", None).unwrap();
+                assert!(super::can_switch_to_personal_account());
+                super::finish_workspace_switch().unwrap();
+                assert!(path.is_file());
+                crate::enterprise_config_file::update(&path, |fields| {
+                    fields.insert("leave_workspace_on_restart".into(), true.into());
+                    Ok(())
+                }).unwrap();
+            }
+            "protected" => {
+                assert!(!super::can_switch_to_personal_account());
+                super::finish_workspace_switch().unwrap();
+                assert!(path.is_file());
+            }
+            "restart" | "again" => {
+                super::finish_workspace_switch().unwrap();
+                assert!(!path.exists());
+                assert!(!crate::app_mode::for_settings(&Default::default()));
+            }
+            "url-only" => {
+                std::fs::write(&path, r#"{"ingest_url":"https://example.test/ingest"}"#).unwrap();
+                super::persist_sign_in_enrollment("test-mdm-key", None).unwrap();
+                assert_eq!(super::get_enterprise_license_key().as_deref(), Some("test-mdm-key"));
+                assert!(!super::can_switch_to_personal_account());
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// The whole point of SCR-300: `gateway_url` is the ONE name the server,
@@ -965,10 +1094,39 @@ fn persist_enterprise_device_config_inner(
     license_key: Option<&str>,
     ingest_url: Option<&str>,
     replaces_license_key: Option<&str>,
+    from_sign_in: bool,
 ) -> Result<(), String> {
     let dir = screenpipe_core::paths::default_screenpipe_data_dir();
     let path = dir.join("enterprise.json");
     crate::enterprise_config_file::update(&path, |json| {
+        if from_sign_in
+            && json
+                .get("license_key")
+                .and_then(|v| v.as_str())
+                .is_some_and(|old| Some(old) != license_key)
+        {
+            return Err("Workspace enrollment changed during sign-in".into());
+        }
+        // A URL-only provisioned device can still obtain its key by signing in.
+        // Keep that enrollment administrator-owned. Only a fresh account
+        // enrollment (or rotation of its original key) can be removed in-app.
+        let new_sign_in = from_sign_in
+            && !json.contains_key("license_key")
+            && !json.contains_key("ingest_url")
+            && user_controls_enrollment();
+        let account_rotation = replaces_license_key.is_some()
+            && sign_in_enrollment(json)
+            && json.get("license_key").and_then(|v| v.as_str()) == replaces_license_key;
+        if new_sign_in || account_rotation {
+            let key = license_key.ok_or("Missing workspace credential")?;
+            json.insert(
+                "sign_in_enrollment".into(),
+                enterprise_license_key_sha256(key).into(),
+            );
+        } else if !from_sign_in && license_key.is_some() {
+            json.remove("sign_in_enrollment");
+            json.remove("leave_workspace_on_restart");
+        }
         if let Some(key) = license_key {
             json.insert(
                 "license_key".to_string(),
@@ -1004,7 +1162,128 @@ pub fn persist_enterprise_device_config(
     license_key: Option<&str>,
     ingest_url: Option<&str>,
 ) -> Result<(), String> {
-    persist_enterprise_device_config_inner(license_key, ingest_url, None)
+    persist_enterprise_device_config_inner(license_key, ingest_url, None, false)
+}
+
+pub(crate) fn persist_sign_in_enrollment(
+    key: &str,
+    ingest_url: Option<&str>,
+) -> Result<(), String> {
+    persist_enterprise_device_config_inner(Some(key), ingest_url, None, true)
+}
+
+fn sign_in_enrollment(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fields
+        .get("license_key")
+        .and_then(|v| v.as_str())
+        .filter(|key| !key.is_empty())
+        .is_some_and(|key| {
+            fields.get("sign_in_enrollment").and_then(|v| v.as_str())
+                == Some(enterprise_license_key_sha256(key).as_str())
+        })
+}
+
+fn user_controls_enrollment() -> bool {
+    if crate::app_mode::is_enterprise_package()
+        || read_enterprise_config_from_windows_registry().is_some()
+        || [
+            "SCREENPIPE_ENTERPRISE_LICENSE_KEY",
+            "SCREENPIPE_ENTERPRISE_INGEST_URL",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if !matches!(
+        dir.join("../Resources/enterprise.json").try_exists(),
+        Ok(false)
+    ) {
+        return false;
+    }
+    matches!(dir.join("enterprise.json").try_exists(), Ok(false))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn can_switch_to_personal_account() -> bool {
+    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .is_some_and(|fields| sign_in_enrollment(&fields))
+        && user_controls_enrollment()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn switch_to_personal_account(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if !can_switch_to_personal_account() {
+        return Err("This workspace enrollment is managed by your administrator.".into());
+    }
+    crate::search_only::prepare_restart()?;
+    set_cloud_token(None, app.clone(), app.state()).await?;
+    crate::store::SettingsStore::clear_workspace_session(&app)?;
+    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+    let changed = crate::enterprise_config_file::update(&path, |fields| {
+        if !sign_in_enrollment(fields) {
+            return Err("Workspace enrollment changed. Please try again.".into());
+        }
+        fields.insert(
+            "leave_workspace_on_restart".into(),
+            serde_json::Value::Bool(true),
+        );
+        Ok(())
+    })?;
+    if !changed {
+        return Ok(()); // Another window already requested this restart.
+    }
+    crate::process_exit::request_prepared_app_relaunch(
+        app,
+        "switch to personal account",
+        std::time::Duration::ZERO,
+    );
+    Ok(())
+}
+
+// Consume the request on the next launch, before policy or upload workers start.
+// All workers in the departing process continue to see the original workspace.
+pub(crate) fn finish_workspace_switch() -> Result<(), String> {
+    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+    finish_workspace_switch_at(&path, user_controls_enrollment)
+}
+
+fn finish_workspace_switch_at(
+    path: &std::path::Path,
+    allowed: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Ok(fields) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw)
+    else {
+        return Ok(());
+    };
+    if fields
+        .get("leave_workspace_on_restart")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        && sign_in_enrollment(&fields)
+        && allowed()
+    {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn persist_recovered_enterprise_device_config(
@@ -1019,7 +1298,12 @@ pub fn persist_recovered_enterprise_device_config(
         read_enterprise_config_from_deployment().and_then(|cfg| cfg.license_key);
     let recovery_anchor =
         recovery_anchor_license_key(bundled_license_key.as_deref(), replaced_license_key);
-    persist_enterprise_device_config_inner(Some(license_key), ingest_url, Some(recovery_anchor))
+    persist_enterprise_device_config_inner(
+        Some(license_key),
+        ingest_url,
+        Some(recovery_anchor),
+        false,
+    )
 }
 
 /// Save the enterprise license key to `~/.screenpipe/enterprise.json`.
@@ -1051,12 +1335,22 @@ pub fn save_enterprise_license_key(license_key: String) -> Result<(), String> {
 /// We only ever touch the user-writable file; a bundled MDM `enterprise.json`
 /// (checked first at boot) keeps precedence. To avoid littering consumer
 /// machines we skip writing a `false` when there's nothing to clear.
+fn update_enterprise_ui_cache(json: &mut serde_json::Map<String, serde_json::Value>, hidden: bool, simplified: bool) {
+    if simplified {
+        json.insert("ui_mode".into(), serde_json::json!("simplified"));
+    } else if json.get("ui_mode").and_then(|value| value.as_str()) == Some("simplified") {
+        json.remove("ui_mode");
+    }
+    if (hidden && !simplified) || json.contains_key("hide_app") {
+        json.insert("hide_app".into(), serde_json::json!(hidden && !simplified));
+    }
+}
+
 fn persist_enterprise_hide_app(hidden: bool) {
+    let simplified = crate::enterprise_policy::is_simplified_ui();
     let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
     match crate::enterprise_config_file::update(&path, |json| {
-        if hidden || json.contains_key("hide_app") {
-            json.insert("hide_app".to_string(), serde_json::Value::Bool(hidden));
-        }
+        update_enterprise_ui_cache(json, hidden, simplified);
         Ok(())
     }) {
         Ok(true) => info!(
@@ -3073,7 +3367,7 @@ pub async fn set_onboarding_step(app_handle: tauri::AppHandle, step: String) -> 
 
     if !crate::should_skip_onboarding() && step == TRIAL_ACTIVATION_PAYWALL_STEP {
         let state = app_handle.state::<crate::recording::RecordingState>();
-        crate::recording::stop_capture(state, app_handle.clone()).await?;
+        crate::recording::stop_capture_with_reason(state, app_handle.clone(), "manual_pause").await?;
         let _ = app_handle.emit("trial-activation-state", "paywall");
     } else if step == TRIAL_ACTIVATION_UNLOCKED_STEP
         && previous_step.as_deref() == Some(TRIAL_ACTIVATION_PAYWALL_STEP)
@@ -3364,6 +3658,7 @@ fn shortcut_reminder_payload(
     settings: &crate::store::SettingsStore,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
+    map.insert("simplifiedUI".into(), serde_json::json!(crate::enterprise_policy::is_simplified_ui().to_string()));
     map.insert(
         "overlay".to_string(),
         serde_json::Value::String(shortcut_reminder_label(
@@ -3416,6 +3711,27 @@ fn shortcut_reminder_payload(
         serde_json::Value::String(settings.shortcut_overlay_display.clone()),
     );
     map
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn native_shortcut_reminder_payload(
+    settings: &crate::store::SettingsStore,
+    context: crate::recording::LocalApiContext,
+) -> serde_json::Value {
+    let mut map = shortcut_reminder_payload(settings);
+    let query = context
+        .api_key
+        .as_deref()
+        .map(|key| format!("?token={}", urlencoding::encode(key)))
+        .unwrap_or_default();
+    for (field, path) in [
+        ("metrics_ws_url", "metrics"),
+        ("events_ws_url", "meeting-overlay"),
+    ] {
+        let url = format!("ws://127.0.0.1:{}/ws/{path}{query}", context.port);
+        map.insert(field.into(), serde_json::Value::String(url));
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Whether the user's persistent choice or temporary snooze hides the normal
@@ -3479,7 +3795,7 @@ pub(crate) async fn maybe_show_shortcut_reminder_on_startup(
     let mut store = crate::store::SettingsStore::get(&app_handle)?.unwrap_or_default();
     let now_unix = chrono::Utc::now().timestamp();
     if shortcut_overlay_hidden_by_choice(
-        store.show_shortcut_overlay,
+        store.show_shortcut_overlay || crate::enterprise_policy::is_simplified_ui(),
         store.shortcut_overlay_snoozed_until,
         now_unix,
     ) {
@@ -3527,7 +3843,7 @@ pub async fn show_shortcut_reminder(
     let mut store = crate::store::SettingsStore::get(&app_handle)?.unwrap_or_default();
     let now_unix = chrono::Utc::now().timestamp();
     if shortcut_overlay_hidden_by_choice(
-        store.show_shortcut_overlay,
+        store.show_shortcut_overlay || crate::enterprise_policy::is_simplified_ui(),
         store.shortcut_overlay_snoozed_until,
         now_unix,
     ) {
@@ -3541,6 +3857,22 @@ pub async fn show_shortcut_reminder(
         store.save(&app_handle)?;
     }
     show_shortcut_reminder_impl(app_handle, true, true).await
+}
+
+fn suppress_shortcut_overlay_for_policy(
+    app_ui_hidden: bool,
+    dormant: bool,
+    simplified_ui: bool,
+) -> bool {
+    (app_ui_hidden || dormant) && !simplified_ui
+}
+
+pub(crate) fn shortcut_overlay_suppressed_by_policy() -> bool {
+    suppress_shortcut_overlay_for_policy(
+        crate::enterprise_policy::is_app_ui_hidden(),
+        crate::headless::is_dormant(),
+        crate::enterprise_policy::is_simplified_ui(),
+    )
 }
 
 /// Shared body of `show_shortcut_reminder`.
@@ -3560,6 +3892,10 @@ pub(crate) async fn show_shortcut_reminder_impl(
     // handshake; the webview fallback shows immediately on every platform.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = wait_for_server;
+
+    if shortcut_overlay_suppressed_by_policy() {
+        return Ok(());
+    }
 
     let label = "shortcut-reminder";
 
@@ -3582,7 +3918,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
     let store = crate::store::SettingsStore::get(&app_handle)
         .unwrap_or_default()
         .unwrap_or_default();
-    if respect_timeline_disabled && store.recording.disable_timeline {
+    if respect_timeline_disabled && store.recording.disable_timeline && !crate::enterprise_policy::is_simplified_ui() {
         info!("timeline disabled: skipping shortcut reminder overlay");
         return Ok(());
     }
@@ -3605,8 +3941,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
             use crate::recording::RecordingState;
             use std::time::Duration;
 
-            // Startup runs before the engine binds :3030. Without waiting, Swift gets no
-            // `metrics_ws_url` and retries /ws/metrics without ?token= when API auth is on.
+            // Give startup time to resolve auth and bind the listener.
             // Wait for server **core** (not only API key): when auth is disabled, key may stay
             // None and we must not spin until the 90s timeout.
             if wait_for_server {
@@ -3625,7 +3960,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
                     }
                     if waited >= MAX_WAIT {
                         warn!(
-                            "native shortcut reminder: server core not ready after {:?} — pass authenticated metrics URLs to Swift after overlay is reopened",
+                            "native shortcut reminder: server core not ready after {:?} — using startup configuration for overlay sockets",
                             MAX_WAIT
                         );
                         break;
@@ -3635,29 +3970,15 @@ pub(crate) async fn show_shortcut_reminder_impl(
                 }
             }
 
-            let mut map = shortcut_reminder_payload(&store);
-            if let Some(state) = app_handle.try_state::<RecordingState>() {
-                let guard = state.server.lock().await;
-                if let Some(ref core) = *guard {
-                    let mut metrics_ws_url = format!("ws://127.0.0.1:{}/ws/metrics", core.port);
-                    let mut events_ws_url =
-                        format!("ws://127.0.0.1:{}/ws/meeting-overlay", core.port);
-                    if let Some(ref key) = core.local_api_key {
-                        let enc = urlencoding::encode(key);
-                        metrics_ws_url = format!("{}?token={}", metrics_ws_url, enc);
-                        events_ws_url = format!("{}?token={}", events_ws_url, enc);
-                    }
-                    map.insert(
-                        "metrics_ws_url".to_string(),
-                        serde_json::json!(metrics_ws_url),
-                    );
-                    map.insert(
-                        "events_ws_url".to_string(),
-                        serde_json::json!(events_ws_url),
-                    );
-                }
+            // The listener can already be serving requests while capture startup
+            // still owns the server slot. Use the same resolved port and key as
+            // the engine so native retries work even after the wait expires.
+            let context = crate::recording::local_api_context_from_app(&app_handle);
+            let native_payload = native_shortcut_reminder_payload(&store, context).to_string();
+            // Policy or another Quit can hide the UI while we wait for the engine.
+            if shortcut_overlay_suppressed_by_policy() {
+                return Ok(());
             }
-            let native_payload = serde_json::Value::Object(map).to_string();
             if native_shortcut_reminder::show(Some(&native_payload)) {
                 native_actions::track_native_overlay_event(
                     &app_handle,
@@ -3750,7 +4071,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
     let mut builder = WebviewWindowBuilder::new(
         &app_handle,
         label,
-        tauri::WebviewUrl::App("shortcut-reminder".into()),
+        tauri::WebviewUrl::App(format!("shortcut-reminder?simplified={}", crate::enterprise_policy::is_simplified_ui()).into()),
     )
     .title("")
     .inner_size(window_width, window_height)
@@ -4094,6 +4415,7 @@ pub(crate) fn notification_belongs_to_overlay(notification_type: Option<&str>) -
 /// Join and open-note cards share the same logical bounds on every surface.
 const MEETING_CARD_WIDTH: f64 = 460.0;
 const MEETING_CARD_HEIGHT: f64 = 124.0;
+const MEETING_OVERLAP_PEEK: f64 = 5.0;
 
 fn shortcut_overlay_scale(size: &str) -> f64 {
     match size {
@@ -4103,16 +4425,16 @@ fn shortcut_overlay_scale(size: &str) -> f64 {
     }
 }
 
-fn meeting_notification_card_size(scale: f64) -> (f64, f64) {
+fn meeting_notification_card_size(scale: f64, overlap_count: usize) -> (f64, f64) {
     (
         MEETING_CARD_WIDTH * scale,
-        MEETING_CARD_HEIGHT * scale,
+        (MEETING_CARD_HEIGHT + MEETING_OVERLAP_PEEK * overlap_count as f64) * scale,
     )
 }
 
 #[cfg(test)]
 fn meeting_join_notification_size(scale: f64) -> (f64, f64) {
-    meeting_notification_card_size(scale)
+    meeting_notification_card_size(scale, 0)
 }
 
 fn meeting_notification_card_payload(payload: &str, scale: f64) -> String {
@@ -4130,7 +4452,19 @@ fn meeting_join_notification_payload(payload: &str, scale: f64) -> String {
     meeting_notification_card_payload(payload, scale)
 }
 
-#[cfg(any(test, target_os = "windows"))]
+fn meeting_overlap_count(payload: &str) -> usize {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return 0;
+    };
+    value["actions"].as_array()
+        .and_then(|actions| actions.iter().find(|action| action["type"] == "meeting_join" && action["url"].as_str().is_some_and(|url| !url.is_empty())))
+        .and_then(|join| join["overlappingMeetings"].as_array())
+        .map_or(0, |rows| rows.iter()
+            .filter(|row| row["title"].is_string() && row["detail"].is_string())
+            .take(2)
+            .count())
+}
+
 fn notification_is_meeting_join(payload: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()
@@ -4189,6 +4523,10 @@ mod meeting_join_notification_tests {
         for (size, width, height) in expected {
             let scale = super::shortcut_overlay_scale(size);
             assert_eq!(super::meeting_join_notification_size(scale), (width, height));
+            assert_eq!(
+                super::meeting_notification_card_size(scale, 2),
+                (width, height + 10.0 * scale)
+            );
             let payload = super::meeting_join_notification_payload(
                 r#"{"id":"meeting","actions":[]}"#,
                 scale,
@@ -4321,15 +4659,16 @@ pub(crate) async fn deliver_notification_panel(
     // no native standalone panel, so only the overlay branch applies and
     // anything the pill refuses falls through to the webview panel below.
     let meeting_card = notification_is_meeting_card(&payload);
-    #[cfg(target_os = "windows")]
     let meeting_join = notification_is_meeting_join(&payload);
+    let payload = if meeting_join {
+        crate::notifications::meeting_join::with_preference(&app_handle, &payload)
+    } else {
+        payload
+    };
     #[cfg(target_os = "windows")]
     {
         native_actions::install_shortcut_action_callback(&app_handle);
-        // Use the shared web card for joins; the Win32 pill only supports a
-        // compact row and cannot render the provider/split-control layout.
-        if !meeting_join
-            && notification_belongs_to_overlay(notification_type.as_deref())
+        if notification_belongs_to_overlay(notification_type.as_deref())
             && native_shortcut_reminder::show_notification(&payload)
         {
             info!("meeting notification rendered from the shortcut overlay");
@@ -4378,7 +4717,7 @@ pub(crate) async fn deliver_notification_panel(
         1.0
     };
     let (window_width, window_height) = if meeting_card {
-        meeting_notification_card_size(overlay_scale)
+        meeting_notification_card_size(overlay_scale, meeting_overlap_count(&payload))
     } else {
         (340.0, 380.0)
     };
@@ -5315,7 +5654,7 @@ fn dir_size(path: &std::path::Path) -> u64 {
 pub fn set_autostart(app_handle: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 
-    #[cfg(all(feature = "enterprise-build", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     if crate::enterprise_persistence::installed() {
         // The protected service owns startup for this package. Keep the
         // user-writable Run entry absent even if an old setting is toggled.
@@ -5345,4 +5684,22 @@ pub fn set_autostart(app_handle: tauri::AppHandle, enabled: bool) -> Result<(), 
         manager.is_enabled().unwrap_or(false)
     );
     Ok(())
+}
+
+/// Apply only the screenshot acquisition rate. HD remains independently owned.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_screenshot_frame_rate(fps: u32) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        screenpipe_screen::screenshot_rate::set(fps).map_err(|error| {
+            warn!(fps, error = %error, "screenshot frame-rate update failed");
+            error.to_string()
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = fps;
+        Err("screenshot acquisition frame rate is supported on macOS and Windows".into())
+    }
 }

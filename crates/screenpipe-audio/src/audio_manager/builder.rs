@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use screenpipe_config::ChannelConfig;
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use std::{collections::HashSet, env, path::PathBuf, sync::Arc, time::Duration};
 
 use screenpipe_core::Language;
@@ -110,6 +111,7 @@ pub struct AudioManagerOptions {
     pub output_path: Option<PathBuf>,
     /// Enable PII removal from audio transcriptions
     pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     /// Filter music-dominant audio before transcription using spectral analysis
     pub filter_music: bool,
     /// When true, automatically follow system default audio devices
@@ -161,6 +163,16 @@ pub struct AudioManagerOptions {
     pub is_disabled: bool,
 }
 
+impl AudioManagerOptions {
+    pub(crate) fn effective_pii_removal_scope(&self) -> PiiRemovalScope {
+        if self.use_pii_removal {
+            self.pii_removal_scope
+        } else {
+            PiiRemovalScope::Disabled
+        }
+    }
+}
+
 impl Default for AudioManagerOptions {
     fn default() -> Self {
         let deepgram_api_key = env::var("DEEPGRAM_API_KEY").ok();
@@ -183,6 +195,7 @@ impl Default for AudioManagerOptions {
             db_path: None,
             deepgram_url: None,
             use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::All,
             filter_music: false,
             use_system_default_audio: true,
             experimental_coreaudio_system_audio: false,
@@ -275,6 +288,12 @@ impl AudioManagerBuilder {
 
     pub fn deepgram_url(mut self, deepgram_url: Option<String>) -> Self {
         self.options.deepgram_url = deepgram_url;
+        self
+    }
+
+    pub fn pii_removal_scope(mut self, scope: PiiRemovalScope) -> Self {
+        self.options.use_pii_removal = scope != PiiRemovalScope::Disabled;
+        self.options.pii_removal_scope = scope;
         self
     }
 
@@ -386,8 +405,17 @@ impl AudioManagerBuilder {
     }
 
     pub async fn build(&mut self, db: Arc<DatabaseManager>) -> Result<AudioManager> {
+        self.build_with_optional_db(Some(db)).await
+    }
+
+    /// Build the native audio pipeline. With no DB, transcribe live into the
+    /// configured raw capture ledger without writing timeline audio or rows.
+    pub async fn build_with_optional_db(
+        &mut self,
+        db: Option<Arc<DatabaseManager>>,
+    ) -> Result<AudioManager> {
         let options = self.build_options().await?;
-        AudioManager::new(options, db).await
+        AudioManager::new_with_optional_db(options, db).await
     }
 
     pub fn is_disabled(mut self, is_disabled: bool) -> Self {

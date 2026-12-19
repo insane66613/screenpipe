@@ -43,8 +43,7 @@ export const audioSearchIndex: SettingsField[] = [
 
 /** Search fields for the Screen destination. */
 export const screenSearchIndex: SettingsField[] = [
-  { label: msg("Screen context capture", {}), keywords: ["screen", "video", "accessibility"] },
-  { label: msg("Screenshots", {}), keywords: ["screen recording", "timeline", "rewind", "pixels", "ocr", "jpeg", "capture"] },
+  { label: msg("Advanced screen capture", {}), keywords: ["screen context capture", "screenshots", "screen recording", "accessibility", "timeline", "rewind", "pixels", "ocr", "jpeg"], conditional: true },
   { label: msg("Use all monitors", {}), keywords: ["monitor", "display"], conditional: true },
   // conditional: monitor picker only renders when "Use all monitors" is off — paired right under that toggle.
   { label: msg("Monitors", {}), conditional: true },
@@ -52,6 +51,7 @@ export const screenSearchIndex: SettingsField[] = [
   { label: msg("Recording quality", {}), keywords: ["fps", "quality"], conditional: true },
   // conditional: hidden when screen recording is off (same gate as Recording quality).
   { label: msg("Capture frequency", {}), keywords: ["screenshot", "interval", "idle", "cadence", "every", "minimum"], conditional: true },
+  { label: msg("Screenshot frame rate", {}), keywords: ["fps", "sampling", "capture", "performance"], conditional: true },
   { label: msg("HD recording for meetings", {}), keywords: ["hd", "meeting"] },
   { label: msg("Chinese mirror", {}), keywords: ["china", "mirror"] },
 ];
@@ -62,6 +62,7 @@ export const searchIndex: SettingsField[] = [
   ...screenSearchIndex,
 ];
 import { RecordingDetailCard } from "./recording-detail-card";
+import { ScreenshotFrameRateCard } from "./screenshot-frame-rate-card";
 import { LockedSetting, ManagedSwitch } from "@/components/enterprise-locked-setting";
 import {
   Select,
@@ -126,7 +127,7 @@ import {
   CommandGroup,
   CommandItem,
 } from "@/components/ui/command";
-import { commands, SettingsStore, MonitorDevice, AudioDeviceInfo, HardwareCapability } from "@/lib/utils/tauri";
+import { commands, SettingsStore, MonitorDevice, AudioDeviceInfo, HardwareCapability, DEFAULT_SCREENSHOT_FRAME_RATE } from "@/lib/utils/tauri";
 
 import {
   useSettings,
@@ -2090,6 +2091,29 @@ export function RecordingSettings({ section }: { section: RecordingSettingsSecti
     }
   }, [settings, updateSettings, debouncedValidateSettings]);
 
+  const handleScreenshotFrameRateChange = useCallback((fps: number) => {
+    let saved = false;
+    void enqueueSettingsWrite(settingsWriteQueueRef.current, async () => {
+      await updateSettings({ screenshotFrameRate: fps });
+      saved = true;
+      const result = await commands.setScreenshotFrameRate(fps);
+      if (result.status === "error") throw new Error(result.error);
+    }).catch((error) => {
+      if (saved) {
+        setPendingChanges(previous => ({ ...previous, screenshotFrameRate: fps }));
+        setHasUnsavedChanges(true);
+      }
+      toast({
+        title: ui("Could not apply screenshot frame rate"),
+        description: saved
+          ? ui("Your preference was saved. Restart recording to apply it.")
+          : ui("Your preference could not be saved. Please try again."),
+        variant: "destructive",
+      });
+      console.error("Screenshot frame-rate update failed", error);
+    });
+  }, [updateSettings, toast, ui]);
+
   const currentPlatform = isMacOS ? "macos" : isWindows ? "windows" : "linux";
   const aecMode = normalizeAecModeForPlatform(
     settings.aecMode ?? "off",
@@ -3755,49 +3779,7 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
       <div className="space-y-2 pt-2">
         <h2 className="text-xs font-semibold text-muted-foreground normal-case tracking-wider px-1">Screen</h2>
 
-        {/* Screen context capture toggle */}
-        <Card className="border-border bg-card">
-          <CardContent className="px-3 py-2.5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center space-x-2.5">
-                <Monitor className="h-4 w-4 text-muted-foreground shrink-0" />
-                <div>
-                  <h3 className="text-sm font-medium text-foreground">Screen context capture</h3>
-                  <p className="text-xs text-muted-foreground">Capture app/window context, accessibility text, screenshot images, and OCR fallback</p>
-                </div>
-              </div>
-              <ManagedSwitch settingKey="disableVision" id="disableVision" checked={!settings.disableVision} onCheckedChange={(checked) => handleSettingsChange({ disableVision: !checked }, true)} />
-            </div>
-          </CardContent>
-        </Card>
-
-        {!settings.disableVision && (
-          <Card className="border-border bg-card">
-            <CardContent className="px-3 py-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2.5">
-                  <Monitor className="h-4 w-4 text-muted-foreground shrink-0" />
-                  <div>
-                    <h3 className="text-sm font-medium text-foreground">Screenshots</h3>
-                    <p className="text-xs text-muted-foreground">Record screen images for the timeline and image-only text. Turning this off keeps existing history and searchable app text.</p>
-                  </div>
-                </div>
-                <ManagedSwitch
-                  aria-label={ui("Screenshots")}
-                  settingKey="disableScreenshots"
-                  id="disableScreenshots"
-                  checked={!(settings.disableScreenshots ?? false)}
-                  onCheckedChange={(checked) => handleSettingsChange({ disableScreenshots: !checked }, true)}
-                />
-              </div>
-              <p className="ml-[26px] mt-2 text-xs text-muted-foreground">
-                Right-click Timeline to hide it. Restore it from Sidebar options. This does not change screenshot capture.
-              </p>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Use All Monitors - right below screen capture toggles */}
+        {/* Use all monitors */}
         {screenshotImagesEnabled && (
           <Card className="border-border bg-card">
             <CardContent className="px-3 py-2.5">
@@ -3929,6 +3911,22 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
           </Card>
         )}
 
+        {screenshotImagesEnabled && (isMacOS || isWindows) && (() => {
+          const idleMs = settings.idleCaptureIntervalMs;
+          // Match the engine's whole-fps floor: sampling must cover idle saves.
+          const minimum = idleMs != null && idleMs > 0
+            ? Math.max(1, Math.ceil(1000 / idleMs)) : 1;
+          return (
+            <LockedSetting settingKey="screenshotFrameRate">
+              <ScreenshotFrameRateCard
+                value={Math.max(settings.screenshotFrameRate ?? DEFAULT_SCREENSHOT_FRAME_RATE, minimum)}
+                minimum={minimum}
+                onChange={handleScreenshotFrameRateChange}
+              />
+            </LockedSetting>
+          );
+        })()}
+
         {/* Capture frequency — guaranteed screenshot cadence. Capture is
             event-driven (clicks, typing, app/window switches, visual change),
             so a screen that sits still can go uncaptured for the power
@@ -4037,6 +4035,58 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
           <BatterySaverSection />
         </div>
       </details>
+
+      <LockedSetting settingKey="screen_recording">
+        <details className="group border-t border-border" data-testid="advanced-screen-capture">
+          <summary className="flex cursor-pointer list-none items-center justify-between rounded-sm px-3 py-2.5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+            <h2 className="text-sm font-medium text-foreground">{ui("Advanced screen capture")}</h2>
+            <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground group-open:rotate-180" />
+          </summary>
+          <div className="space-y-2 pt-2">
+            {/* Screen context capture toggle */}
+            <Card className="border-border bg-card">
+              <CardContent className="px-3 py-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2.5">
+                    <Monitor className="h-4 w-4 text-muted-foreground shrink-0" />
+                    <div>
+                      <h3 className="text-sm font-medium text-foreground">Screen context capture</h3>
+                      <p className="text-xs text-muted-foreground">Capture app/window context, accessibility text, screenshot images, and OCR fallback</p>
+                    </div>
+                  </div>
+                  <ManagedSwitch aria-label={ui("Screen context capture")} settingKey="disableVision" id="disableVision" checked={!settings.disableVision} onCheckedChange={(checked) => handleSettingsChange({ disableVision: !checked }, true)} />
+                </div>
+              </CardContent>
+            </Card>
+
+            {!settings.disableVision && (
+              <Card className="border-border bg-card">
+                <CardContent className="px-3 py-2.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-2.5">
+                      <Monitor className="h-4 w-4 text-muted-foreground shrink-0" />
+                      <div>
+                        <h3 className="text-sm font-medium text-foreground">Screenshots</h3>
+                        <p className="text-xs text-muted-foreground">Record screen images for the timeline and image-only text. Turning this off keeps existing history and searchable app text.</p>
+                      </div>
+                    </div>
+                    <ManagedSwitch
+                      aria-label={ui("Screenshots")}
+                      settingKey="disableScreenshots"
+                      id="disableScreenshots"
+                      checked={!(settings.disableScreenshots ?? false)}
+                      onCheckedChange={(checked) => handleSettingsChange({ disableScreenshots: !checked }, true)}
+                    />
+                  </div>
+                  <p className="ml-[26px] mt-2 text-xs text-muted-foreground">
+                    Right-click Timeline to hide it. Restore it from Sidebar options. This does not change screenshot capture.
+                  </p>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+        </details>
+      </LockedSetting>
       </>
       )}
 

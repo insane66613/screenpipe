@@ -11,6 +11,7 @@ export type TeamEntry = {
   kind: "team" | "no-team" | "signed-out" | "unavailable" | "enterprise";
   teamId?: string;
   canInvite?: boolean;
+  isBusiness?: boolean;
 };
 type Summary = { id: string; name: string; plan?: string } | null;
 const teamPage = screenpipeWebUrl("/team-dashboard", "https://screenpipe.com");
@@ -18,11 +19,13 @@ const teamPage = screenpipeWebUrl("/team-dashboard", "https://screenpipe.com");
 /** Passive identity lookup. Never loads configs, creates a team, or mints invitations. */
 export function useTeamSummary({
   token,
+  clerkId,
   enabled,
   enterprise,
   orgName,
 }: {
   token?: string | null;
+  clerkId?: string | null;
   enabled: boolean;
   enterprise: boolean;
   orgName?: string | null;
@@ -107,13 +110,22 @@ export function useTeamSummary({
     return { label: "Invite your team", href: teamPage, kind: "signed-out" };
   if (!result || result.token !== token)
     return { label: "Team", href: teamPage, kind: "unavailable" };
-  return result.team
-    ? {
-        label: result.team.name,
-        kind: "team",
-        teamId: result.team.id,
-        canInvite: result.role === "admin" && result.team.plan === "team",
-        href: `${teamPage}?team_id=${encodeURIComponent(result.team.id)}`,
-      }
-    : { label: "Invite your team", href: teamPage, kind: "no-team" };
+  if (result.team) {
+    const isBusiness = result.team.plan === "team";
+    const query = new URLSearchParams({ team_id: result.team.id });
+    if (clerkId) query.set("desktop_account", clerkId);
+    const destination = isBusiness
+      ? screenpipeWebUrl("/account/workspace", "https://screenpipe.com")
+      : teamPage;
+    if (isBusiness) query.set("plan", "business");
+    return {
+      label: result.team.name,
+      kind: "team",
+      teamId: result.team.id,
+      canInvite: result.role === "admin" && isBusiness,
+      isBusiness,
+      href: `${destination}?${query}`,
+    };
+  }
+  return { label: "Invite your team", href: teamPage, kind: "no-team" };
 }

@@ -77,7 +77,8 @@ use crate::RedactError;
 use crate::SpanLabel;
 
 const RFDETR_NAME: &str = "rfdetr";
-pub(crate) const RFDETR_VERSION: u32 = 38; // matches the rfdetr_v38 ONNX (fp16, 512px, real-app trained)
+pub(crate) const RFDETR_VERSION: u32 = 130; // matches rfdetr_v130a.onnx (W16A32 dl36, 768px, V5 surgical class-11 secret bridge)
+pub(crate) const CROP_VERIFIER_VERSION: u32 = 8; // matches pii_crop_verifier_v8.onnx (2.37 MiB gz, zero-OCR native 1:1 Strip-Transformer, 0/20 frontier FP)
 
 #[cfg(feature = "onnx-cpu")]
 const NUM_CLASSES: usize = 12;
@@ -163,6 +164,15 @@ pub struct RfdetrConfig {
     /// Off only for measurement: the audit example runs a corpus both ways to
     /// show the added area is confined to genuinely wrapped secrets.
     pub extend_wrapped_secrets: bool,
+    /// Optional path to `pii_role_fusion_v4.onnx` (~2.1 MB). When present and
+    /// `ax_nodes` are passed via [`ImageRedactor::detect_with_a11y`], fuses
+    /// zero-text OS accessibility structure with vision proposals (~1.4 ms CPU).
+    pub role_model_path: Option<PathBuf>,
+    /// Optional path to `pii_crop_verifier_v8.onnx` (`2.37 MiB` gz). When
+    /// present, verifies Stage-1 `Secret` proposals and promotes visually
+    /// verified `Id`/`Url`/`Repo`/`Handle` secrets from raw native `1:1`
+    /// `32×640` pixel strips (zero runtime OCR).
+    pub crop_verifier_model_path: Option<PathBuf>,
 }
 
 impl Default for RfdetrConfig {
@@ -178,36 +188,80 @@ impl Default for RfdetrConfig {
             conf_threshold: 0.50,
             tiled_inference: true,
             extend_wrapped_secrets: true,
+            role_model_path: match std::env::var_os("SCREENPIPE_PII_ROLE_MODEL_PATH") {
+                Some(v) if v.is_empty() => None,
+                Some(v) => Some(PathBuf::from(v)),
+                None => Some(Self::default_role_model_path()),
+            },
+            crop_verifier_model_path: match std::env::var_os(
+                "SCREENPIPE_PII_CROP_VERIFIER_MODEL_PATH",
+            ) {
+                Some(v) if v.is_empty() => None,
+                Some(v) => Some(PathBuf::from(v)),
+                None => Some(Self::default_crop_verifier_model_path()),
+            },
         }
     }
 }
 
 impl RfdetrConfig {
-    /// `~/.screenpipe/models/rfdetr_v38.onnx`. Created lazily by
+    /// `~/.screenpipe/models/rfdetr_v130a.onnx`. Created lazily by
     /// [`Self::ensure_model_present`] on first run.
     pub fn default_model_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".screenpipe")
             .join("models")
-            .join("rfdetr_v38.onnx")
+            .join("rfdetr_v130a.onnx")
     }
 
-    /// HuggingFace download URL for the canonical ONNX. Pinned to
-    /// `main` so a model bump goes through a deliberate code change
-    /// (URL + expected SHA-256 + [`RFDETR_VERSION`] all bumped
-    /// together).
-    pub const HF_DOWNLOAD_URL: &'static str =
-        "https://huggingface.co/screenpipe/pii-image-redactor/resolve/main/rfdetr_v38.onnx";
+    /// `~/.screenpipe/models/pii_role_fusion_v4.onnx` — canonical local cache
+    /// location for the optional V4 accessibility role-fusion head (~2.1 MB).
+    pub fn default_role_model_path() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".screenpipe")
+            .join("models")
+            .join("pii_role_fusion_v4.onnx")
+    }
 
-    /// Expected SHA-256 of the canonical `rfdetr_v38.onnx`. Verified
-    /// after every download. If a future training run produces a new
-    /// best, bump [`RFDETR_VERSION`], re-publish to HF, update this
-    /// constant. Note: the worker is destructive-only and does NOT
-    /// re-redact already-processed frames, so a model-version bump
-    /// only takes effect for newly-captured frames going forward.
+    /// `~/.screenpipe/models/pii_crop_verifier_v8.onnx` — canonical local cache
+    /// location for the optional Stage-2 zero-OCR native `1:1` secret verifier (`2.37 MiB` gz).
+    pub fn default_crop_verifier_model_path() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".screenpipe")
+            .join("models")
+            .join("pii_crop_verifier_v8.onnx")
+    }
+
+    /// Immutable public download URL for the canonical `rfdetr_v130a.onnx`
+    /// (`35.16 MiB` HTTP gzip), pinned to an exact `models-static` commit so a
+    /// model bump goes through a deliberate code change (URL + expected SHA-256
+    /// + [`RFDETR_VERSION`] all bumped together).
+    pub const HF_DOWNLOAD_URL: &'static str =
+        "https://raw.githubusercontent.com/screenpipe/privacy-filter/4923da5e3e1cd38e28492818a7e7c0d560895a41/rfdetr_v130a.onnx";
+
+    /// Expected SHA-256 of the canonical `rfdetr_v130a.onnx`. Verified
+    /// after every download before atomic rename into place.
     pub const EXPECTED_SHA256: &'static str =
-        "0e968657aafcfb2c5d61ece264d5959ddeeec53091171fae226b45ecd3a8a880";
+        "32cb076c10bd1371d058cbb88717ba5afc60abb1baf7a862281a3d28f2d80f80";
+
+    /// Pinned public download URL + SHA-256 for `pii_role_fusion_v4.onnx`
+    /// (`1.68 MiB` HTTP gzip).
+    pub const ROLE_HF_DOWNLOAD_URL: Option<&'static str> = Some(
+        "https://raw.githubusercontent.com/screenpipe/privacy-filter/4923da5e3e1cd38e28492818a7e7c0d560895a41/pii_role_fusion_v4.onnx",
+    );
+    pub const ROLE_EXPECTED_SHA256: Option<&'static str> =
+        Some("5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789");
+
+    /// Pinned public download URL + SHA-256 for `pii_crop_verifier_v8.onnx`
+    /// (`2.37 MiB` HTTP gzip; combined vision stack `39.21 MiB < 40 MB`).
+    pub const CROP_VERIFIER_HF_DOWNLOAD_URL: Option<&'static str> = Some(
+        "https://raw.githubusercontent.com/screenpipe/privacy-filter/b7bf18c28b98e4ab35990787b7af70cb0c186883/pii_crop_verifier_v8.onnx",
+    );
+    pub const CROP_VERIFIER_EXPECTED_SHA256: Option<&'static str> =
+        Some("ef6b7ae61489ca6237a28124cd142c51dd9fb7532519000d0f95b25f25cc4258");
 
     /// Make sure the ONNX is present on disk. Idempotent — does
     /// nothing if [`Self::model_path`] already exists with the
@@ -219,61 +273,113 @@ impl RfdetrConfig {
     /// `<model_path>`. A killed process leaves at most a `.partial`
     /// that the next call cleans up.
     pub async fn ensure_model_present(&self) -> Result<(), RedactError> {
-        if self.model_path.exists() && Self::sha256_matches(&self.model_path)? {
+        Self::ensure_file_present(
+            &self.model_path,
+            Self::HF_DOWNLOAD_URL,
+            Self::EXPECTED_SHA256,
+            "rfdetr",
+        )
+        .await?;
+
+        if let (Some(rp), Some(role_url), Some(role_sha)) = (
+            self.role_model_path.as_deref(),
+            Self::ROLE_HF_DOWNLOAD_URL,
+            Self::ROLE_EXPECTED_SHA256,
+        ) {
+            if rp == Self::default_role_model_path() {
+                if let Err(e) =
+                    Self::ensure_file_present(rp, role_url, role_sha, "rfdetr-role").await
+                {
+                    tracing::warn!(
+                        target = %rp.display(),
+                        error = %e,
+                        "optional V4 role-fusion download failed; continuing with pure vision"
+                    );
+                }
+            }
+        }
+
+        if let (Some(cp), Some(crop_url), Some(crop_sha)) = (
+            self.crop_verifier_model_path.as_deref(),
+            Self::CROP_VERIFIER_HF_DOWNLOAD_URL,
+            Self::CROP_VERIFIER_EXPECTED_SHA256,
+        ) {
+            if cp == Self::default_crop_verifier_model_path() {
+                if let Err(e) =
+                    Self::ensure_file_present(cp, crop_url, crop_sha, "rfdetr-crop-verifier").await
+                {
+                    tracing::warn!(
+                        target = %cp.display(),
+                        error = %e,
+                        "optional Stage-2 crop-verifier download failed; continuing with Stage-1 vision"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_file_present(
+        target: &Path,
+        url: &'static str,
+        expected_sha256: &'static str,
+        label: &'static str,
+    ) -> Result<(), RedactError> {
+        if target.exists() && Self::sha256_matches_expected(target, expected_sha256)? {
             return Ok(());
         }
 
-        if let Some(parent) = self.model_path.parent() {
+        if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| RedactError::Runtime(format!("mkdir {}: {e}", parent.display())))?;
         }
 
-        let tmp = self.model_path.with_extension("onnx.partial");
+        let tmp = target.with_extension("onnx.partial");
         // Best-effort cleanup of a stale partial.
         let _ = tokio::fs::remove_file(&tmp).await;
 
         tracing::info!(
-            url = Self::HF_DOWNLOAD_URL,
-            target = %self.model_path.display(),
-            "downloading rfdetr_v38.onnx (~60 MB) — first-run only"
+            url = url,
+            target = %target.display(),
+            label = label,
+            "downloading PII model — first-run only"
         );
         let resp = reqwest::Client::new()
-            .get(Self::HF_DOWNLOAD_URL)
+            .get(url)
             .send()
             .await
-            .map_err(|e| RedactError::Runtime(format!("rfdetr download GET: {e}")))?;
+            .map_err(|e| RedactError::Runtime(format!("{label} download GET: {e}")))?;
         if !resp.status().is_success() {
             return Err(RedactError::Runtime(format!(
-                "rfdetr download returned {}",
+                "{label} download returned {}",
                 resp.status()
             )));
         }
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| RedactError::Runtime(format!("rfdetr download body: {e}")))?;
+            .map_err(|e| RedactError::Runtime(format!("{label} download body: {e}")))?;
 
         // Verify SHA-256 BEFORE landing the file at the final path.
         let actual = Self::hex_sha256(&bytes);
-        if actual != Self::EXPECTED_SHA256 {
+        if actual != expected_sha256 {
             return Err(RedactError::Runtime(format!(
-                "rfdetr download checksum mismatch: got {}, want {}",
-                actual,
-                Self::EXPECTED_SHA256
+                "{label} download checksum mismatch: got {actual}, want {expected_sha256}"
             )));
         }
 
         tokio::fs::write(&tmp, &bytes)
             .await
-            .map_err(|e| RedactError::Runtime(format!("rfdetr write tmp: {e}")))?;
-        tokio::fs::rename(&tmp, &self.model_path)
+            .map_err(|e| RedactError::Runtime(format!("{label} write tmp: {e}")))?;
+        tokio::fs::rename(&tmp, target)
             .await
-            .map_err(|e| RedactError::Runtime(format!("rfdetr rename: {e}")))?;
+            .map_err(|e| RedactError::Runtime(format!("{label} rename: {e}")))?;
         tracing::info!(
-            target = %self.model_path.display(),
+            target = %target.display(),
             bytes = bytes.len(),
-            "rfdetr_v38.onnx ready"
+            label = label,
+            "PII model ready"
         );
         Ok(())
     }
@@ -291,10 +397,10 @@ impl RfdetrConfig {
         s
     }
 
-    fn sha256_matches(path: &Path) -> Result<bool, RedactError> {
+    fn sha256_matches_expected(path: &Path, expected_sha256: &str) -> Result<bool, RedactError> {
         let bytes = std::fs::read(path)
             .map_err(|e| RedactError::Runtime(format!("read {}: {e}", path.display())))?;
-        Ok(Self::hex_sha256(&bytes) == Self::EXPECTED_SHA256)
+        Ok(Self::hex_sha256(&bytes) == expected_sha256)
     }
 }
 
@@ -305,9 +411,29 @@ mod imp {
     use super::*;
     use std::sync::Mutex;
 
-    use ndarray::Array4;
+    use ndarray::{Array3, Array4};
     use ort::session::{builder::GraphOptimizationLevel, Session};
     use ort::value::TensorRef;
+
+    /// Returns `true` when the caller opted out of CoreML via
+    /// `SCREENPIPE_RFDETR_DISABLE_COREML=1|true|yes`.
+    ///
+    /// Useful on memory-constrained 8 GB Macs (CPU peak memory footprint is
+    /// ~972 MB vs ~2.40 GB cached CoreML MLProgram) and for A/B diagnostics
+    /// without recompiling.
+    #[cfg(feature = "onnx-coreml")]
+    pub(super) fn parse_disable_coreml_flag(val: Option<&str>) -> bool {
+        matches!(
+            val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        )
+    }
+
+    #[cfg(feature = "onnx-coreml")]
+    fn coreml_disabled_by_env() -> bool {
+        let val = std::env::var("SCREENPIPE_RFDETR_DISABLE_COREML").ok();
+        parse_disable_coreml_flag(val.as_deref())
+    }
 
     /// Wrap ORT Session::builder() in panic handling. ONNX Runtime can panic
     /// on initialization if the API fails (e.g. missing drivers, corrupted binary,
@@ -338,21 +464,51 @@ mod imp {
                     // (With CoreML the CPU pool only runs CoreML-rejected
                     // fallback ops, where 2 was already the right number.)
                     .with_intra_threads(2)?;
-                // Offload to the Apple Neural Engine (Mac) / NPU (Windows) instead of
-                // running CPU-only. CoreML MLProgram + ComputeUnits::All measured ~3.4x
-                // faster than the legacy default and keeps the work off the CPU/GPU.
-                // Shadowed again by the directml rebind when both features are
-                // enabled (Windows app build), which leaves this `mut` unused there.
+                // Offload to Apple Metal GPU (`ComputeUnits::CPUAndGPU`) instead of
+                // `ComputeUnits::All` (ANE). Exported FP16 / W16A32 ONNX ops underflow
+                // on the ANE compiler (measured on v38: detections collapsed 164 -> 13
+                // over 400 real frames).
+                //
+                // Verified 2026-12-04 on `rfdetr_v122a.onnx` (768x768 W16A32, 811 nodes,
+                // 5-window tiled 1080p via `rfdetr_ep_probe` on Apple Silicon):
+                //   - `MLProgram` + `CPUAndGPU` + static shapes + subgraphs (4 partitions,
+                //     799/811 nodes on CoreML): 183 ms/frame cached (125 ms with a11y),
+                //     10.2 s CPU time / 30 frames, 1,592 MB RSS / 2,402 MB peak footprint
+                //     (cold compile: 29.3 s, 1,855 MB RSS).
+                //   - CPU EP (`no arena, 2t`): 2,023 ms/frame (1,287 ms with a11y),
+                //     99.2 s CPU time / 30 frames, 986 MB RSS / 972 MB peak footprint.
+                // CoreML MLProgram is 11.0x faster and uses 9.7x less CPU than CPU EP,
+                // while `SCREENPIPE_RFDETR_DISABLE_COREML=1` preserves a low-RAM CPU
+                // fallback (~972 MB vs ~2.40 GB peak footprint) without recompiling.
                 #[cfg(feature = "onnx-coreml")]
                 #[allow(unused_mut)]
-                let mut builder = builder.with_execution_providers([
-                    ort::ep::CoreML::default()
+                let mut builder = if coreml_disabled_by_env() {
+                    tracing::info!(
+                        "SCREENPIPE_RFDETR_DISABLE_COREML set — using CPU EP for rfdetr"
+                    );
+                    builder.with_execution_providers([ort::ep::CPU::default()
+                        .with_arena_allocator(false)
+                        .build()])?
+                } else {
+                    let mut coreml = ort::ep::CoreML::default()
                         .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
-                        .with_compute_units(ort::ep::coreml::ComputeUnits::All)
-                        .with_subgraphs(true)
-                        .build(),
-                    ort::ep::CPU::default().with_arena_allocator(false).build(),
-                ])?;
+                        .with_compute_units(ort::ep::coreml::ComputeUnits::CPUAndGPU)
+                        .with_static_input_shapes(true)
+                        .with_subgraphs(true);
+                    if let (Some(parent), Some(stem)) = (
+                        model_path.parent(),
+                        model_path.file_stem().and_then(|s| s.to_str()),
+                    ) {
+                        let cache_dir = parent.join("coreml-cache-v1").join(stem);
+                        if std::fs::create_dir_all(&cache_dir).is_ok() {
+                            coreml = coreml.with_model_cache_dir(cache_dir.to_string_lossy());
+                        }
+                    }
+                    builder.with_execution_providers([
+                        coreml.build(),
+                        ort::ep::CPU::default().with_arena_allocator(false).build(),
+                    ])?
+                };
                 #[cfg(feature = "onnx-directml")]
                 let mut builder = builder.with_execution_providers([
                     ort::ep::DirectML::default().with_device_id(0).build(),
@@ -384,10 +540,45 @@ mod imp {
         }
     }
 
+    /// CPU-only ORT session helper for small dynamic-batch auxiliary heads
+    /// (`pii_crop_verifier_v6.onnx`, `2.37 MiB` gz) so they avoid CoreML
+    /// static-shape recompilation and add `<30 MB` RSS.
+    fn create_cpu_session_safe(model_path: &std::path::Path) -> Result<Session, RedactError> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<Session, ort::Error> {
+                Session::builder()?
+                    .with_optimization_level(GraphOptimizationLevel::Level3)?
+                    .with_intra_op_spinning(false)?
+                    .with_intra_threads(2)?
+                    .with_execution_providers([ort::ep::CPU::default()
+                        .with_arena_allocator(false)
+                        .build()])?
+                    .commit_from_file(model_path)
+            },
+        )) {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(e)) => Err(RedactError::Runtime(format!(
+                "ort cpu session creation: {e}"
+            ))),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&'static str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                Err(RedactError::Runtime(format!(
+                    "ort cpu session init panicked: {msg}"
+                )))
+            }
+        }
+    }
+
     pub struct RfdetrRedactor {
         cfg: RfdetrConfig,
         // Mutex because ort::Session::run takes &mut self.
         session: Mutex<Session>,
+        role_session: Option<Mutex<Session>>,
+        crop_verifier_session: Option<Mutex<Session>>,
         input_size: u32,
     }
 
@@ -412,6 +603,62 @@ mod imp {
 
             let session = create_session_safe(&cfg.model_path)?;
 
+            let role_session = match cfg.role_model_path.as_deref() {
+                Some(rp) if rp.exists() => match create_session_safe(rp) {
+                    Ok(rs) => {
+                        tracing::info!(
+                            path = %rp.display(),
+                            "loaded V4 role-fusion ONNX session"
+                        );
+                        Some(Mutex::new(rs))
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %rp.display(),
+                            error = %e,
+                            "optional V4 role-fusion ONNX failed to load; falling back to pure vision"
+                        );
+                        None
+                    }
+                },
+                Some(rp) => {
+                    tracing::warn!(
+                        path = %rp.display(),
+                        "optional V4 role-fusion ONNX not found; falling back to pure vision"
+                    );
+                    None
+                }
+                None => None,
+            };
+
+            let crop_verifier_session = match cfg.crop_verifier_model_path.as_deref() {
+                Some(cp) if cp.exists() => match create_cpu_session_safe(cp) {
+                    Ok(cs) => {
+                        tracing::info!(
+                            path = %cp.display(),
+                            "loaded Stage-2 zero-OCR native 1:1 crop verifier ONNX session"
+                        );
+                        Some(Mutex::new(cs))
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %cp.display(),
+                            error = %e,
+                            "optional Stage-2 crop verifier failed to load; falling back to Stage-1 vision"
+                        );
+                        None
+                    }
+                },
+                Some(cp) => {
+                    tracing::debug!(
+                        path = %cp.display(),
+                        "optional Stage-2 crop verifier not found; continuing with Stage-1 vision"
+                    );
+                    None
+                }
+                None => None,
+            };
+
             let input_size = if cfg.input_size > 0 {
                 cfg.input_size
             } else {
@@ -421,56 +668,278 @@ mod imp {
             Ok(Self {
                 cfg,
                 session: Mutex::new(session),
+                role_session,
+                crop_verifier_session,
                 input_size,
             })
         }
 
+        /// Whether the optional V4 accessibility role-fusion session is active.
+        pub fn has_role_fusion(&self) -> bool {
+            self.role_session.is_some()
+        }
+
+        /// Whether the optional Stage-2 zero-OCR native `1:1` crop verifier is active.
+        pub fn has_crop_verifier(&self) -> bool {
+            self.crop_verifier_session.is_some()
+        }
+
         fn infer(&self, image_path: &Path) -> Result<Vec<ImageRegion>, RedactError> {
+            self.infer_with_a11y(image_path, None)
+        }
+
+        fn infer_with_a11y(
+            &self,
+            image_path: &Path,
+            ax_nodes: Option<&[crate::a11y_context::AxNode]>,
+        ) -> Result<Vec<ImageRegion>, RedactError> {
             let img = image::open(image_path)
                 .map_err(|e| RedactError::Runtime(format!("open {}: {e}", image_path.display())))?
                 .to_rgb8();
             let (orig_w, orig_h) = (img.width(), img.height());
+            let big = should_tile_frame(orig_w, orig_h, self.input_size);
 
-            // Tiling only pays when the frame is much larger than the model
-            // input. On a frame already near `input_size` the downscale loses
-            // nothing, so 4× the compute would buy nothing.
-            let big = orig_w >= self.input_size * 2 && orig_h >= self.input_size * 3 / 2;
-            if !self.cfg.tiled_inference || !big {
-                let regions = self.infer_window(&img, 0, 0, orig_w, orig_h)?;
-                return Ok(self.extend_wrapped_secrets(&img, regions));
+            let non_empty_ax = ax_nodes.filter(|nodes| !nodes.is_empty());
+            if let (Some(nodes), Some(role_mutex)) = (non_empty_ax, self.role_session.as_ref()) {
+                let prop_floor = self
+                    .cfg
+                    .conf_threshold
+                    .min(crate::role_fusion::ROLE_PROPOSAL_FLOOR);
+                let hint_floor = prop_floor.min(0.04);
+                let whole_hints =
+                    self.infer_window_proposals(&img, 0, 0, orig_w, orig_h, hint_floor)?;
+                let mut raw_props: Vec<_> = whole_hints
+                    .iter()
+                    .filter(|p| p.score >= prop_floor)
+                    .cloned()
+                    .collect();
+                if self.cfg.tiled_inference && big {
+                    for (x, y, w, h) in select_a11y_tile_windows(
+                        orig_w,
+                        orig_h,
+                        self.input_size,
+                        nodes,
+                        &whole_hints,
+                    ) {
+                        raw_props
+                            .extend(self.infer_window_proposals(&img, x, y, w, h, prop_floor)?);
+                    }
+                }
+                let nms_props = crate::role_fusion::suppress_proposal_overlaps(raw_props, 0.55);
+                let mut fused =
+                    self.run_role_fusion(role_mutex, &nms_props, nodes, orig_w, orig_h)?;
+                if let Some(cv_mutex) = self.crop_verifier_session.as_ref() {
+                    fused = self.run_crop_verifier(cv_mutex, &img, fused)?;
+                }
+                return Ok(suppress_overlaps(fused));
             }
 
-            // UNION of the whole frame and 2×2 tiles — the tiles ADD to the
-            // whole-frame pass, they do not replace it.
-            //
-            // This is load-bearing. The model has a narrow trained scale band.
-            // Real desktop frames sit BELOW it (a 14 px line lands at ~8 px
-            // once squeezed to 512), so tiling lifts them into band and recall
-            // rises. But content already inside the band gets magnified OUT of
-            // it by the same 1.8×, and recall collapses: measured on the
-            // planted harness, tiles alone score 56.1 % (person 25/109,
-            // address 43/107) against 95.7 % for the whole frame. Taking the
-            // union scores 96.7 % — better than either alone, because
-            // whichever pass presents a given string at the trained scale
-            // catches it.
-            //
-            let mut all: Vec<ImageRegion> = Vec::new();
-            for (i, (x, y, w, h)) in inference_windows(orig_w, orig_h).into_iter().enumerate() {
-                let regions = self.infer_window(&img, x, y, w, h)?;
-                if i == 0 {
-                    // Guard C: only whole-frame secret detections are eligible
-                    // for continuation extension. Tiled inference emits ~8.5x
-                    // more secret boxes, and every model-reachable
-                    // over-redaction found while stress-testing this came
-                    // through a tile-only box. `inference_windows()[0]` is the
-                    // whole frame, so restricting it here is structural rather
-                    // than a flag someone can flip.
-                    all.extend(self.extend_wrapped_secrets(&img, regions));
-                } else {
-                    all.extend(regions);
+            // Pure-vision path (or fallback when role ONNX is absent):
+            // When the Stage-2 crop verifier is loaded, mine Stage-1 proposals at the
+            // lower proposal floor (`0.12`) so Stage 2 can both veto clean lookalike FPs
+            // and promote misclassified `id`/`url`/`repo`/`handle` secrets before final
+            // `conf_threshold` filtering.
+            let stage1_floor = if self.crop_verifier_session.is_some() {
+                self.cfg
+                    .conf_threshold
+                    .min(crate::crop_verifier::STAGE1_PROPOSAL_FLOOR)
+            } else {
+                self.cfg.conf_threshold
+            };
+            let mut regions = if !self.cfg.tiled_inference || !big {
+                let regions =
+                    self.infer_window_at_floor(&img, 0, 0, orig_w, orig_h, stage1_floor)?;
+                self.extend_wrapped_secrets(&img, regions)
+            } else if let Some(nodes) = non_empty_ax {
+                let hint_floor = stage1_floor.min(0.04);
+                let whole_props =
+                    self.infer_window_proposals(&img, 0, 0, orig_w, orig_h, hint_floor)?;
+                let whole_regions: Vec<ImageRegion> = whole_props
+                    .iter()
+                    .filter(|p| p.score >= stage1_floor)
+                    .map(|p| ImageRegion {
+                        bbox: p.bbox,
+                        label: p.label,
+                        score: p.score,
+                    })
+                    .collect();
+                let mut all = self.extend_wrapped_secrets(&img, whole_regions);
+                for (x, y, w, h) in
+                    select_a11y_tile_windows(orig_w, orig_h, self.input_size, nodes, &whole_props)
+                {
+                    all.extend(self.infer_window_at_floor(&img, x, y, w, h, stage1_floor)?);
+                }
+                suppress_overlaps(all)
+            } else {
+                // UNION of the whole frame and 2×2 tiles — the tiles ADD to the
+                // whole-frame pass, they do not replace it.
+                let mut all: Vec<ImageRegion> = Vec::new();
+                for (i, (x, y, w, h)) in inference_windows(orig_w, orig_h).into_iter().enumerate() {
+                    let regions = self.infer_window_at_floor(&img, x, y, w, h, stage1_floor)?;
+                    if i == 0 {
+                        // Guard C: only whole-frame secret detections are eligible
+                        // for continuation extension.
+                        all.extend(self.extend_wrapped_secrets(&img, regions));
+                    } else {
+                        all.extend(regions);
+                    }
+                }
+                suppress_overlaps(all)
+            };
+
+            if let Some(cv_mutex) = self.crop_verifier_session.as_ref() {
+                regions = suppress_overlaps(self.run_crop_verifier(cv_mutex, &img, regions)?);
+            }
+
+            if let Some(nodes) = non_empty_ax {
+                crate::a11y_context::merge_image_regions(
+                    &mut regions,
+                    crate::role_fusion::forced_a11y_secret_regions(nodes, orig_w, orig_h),
+                );
+            }
+            Ok(regions)
+        }
+
+        fn run_crop_verifier(
+            &self,
+            cv_mutex: &Mutex<Session>,
+            img: &image::RgbImage,
+            regions: Vec<ImageRegion>,
+        ) -> Result<Vec<ImageRegion>, RedactError> {
+            use crate::crop_verifier::{
+                apply_verified_logits, extract_native1x_4ch, is_verifiable_region, CROP_H, CROP_W,
+                DEFAULT_BIAS_SHIFT, MAX_CROPS_PER_FRAME, STAGE1_PROPOSAL_FLOOR,
+            };
+
+            let eligible: Vec<usize> = regions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| is_verifiable_region(r, STAGE1_PROPOSAL_FLOOR))
+                .map(|(i, _)| i)
+                .take(MAX_CROPS_PER_FRAME)
+                .collect();
+
+            if eligible.is_empty() {
+                return Ok(regions
+                    .into_iter()
+                    .filter(|r| r.score >= self.cfg.conf_threshold)
+                    .collect());
+            }
+
+            let batch = eligible.len();
+            let stride = 4 * CROP_H * CROP_W;
+            let mut flat = Vec::with_capacity(batch * stride);
+            for &idx in &eligible {
+                flat.extend_from_slice(&extract_native1x_4ch(img, regions[idx].bbox));
+            }
+            let input = Array4::<f32>::from_shape_vec((batch, 4, CROP_H, CROP_W), flat)
+                .map_err(rt_err("crop_verifier input shape"))?;
+
+            let mut session = cv_mutex
+                .lock()
+                .map_err(|_| RedactError::Runtime("crop_verifier session mutex poisoned".into()))?;
+            let input_name = session.inputs()[0].name().to_string();
+            let outputs = session
+                .run(
+                    ort::inputs![input_name => TensorRef::from_array_view(input.view())
+                        .map_err(rt_err("crop_verifier tensor view"))?],
+                )
+                .map_err(rt_err("crop_verifier ort run"))?;
+
+            let mut sec_logits: Option<Vec<f32>> = None;
+            for (name, value) in outputs.iter() {
+                if name == "sec_logit" || sec_logits.is_none() {
+                    let arr = value
+                        .try_extract_array::<f32>()
+                        .map_err(rt_err("extract crop_verifier sec_logit"))?;
+                    sec_logits = Some(arr.iter().copied().collect());
+                    if name == "sec_logit" {
+                        break;
+                    }
                 }
             }
-            Ok(suppress_overlaps(all))
+            let sec_logits = sec_logits.ok_or_else(|| {
+                RedactError::Runtime("missing crop_verifier sec_logit output".into())
+            })?;
+
+            Ok(apply_verified_logits(
+                regions,
+                &eligible,
+                &sec_logits,
+                DEFAULT_BIAS_SHIFT,
+                self.cfg.conf_threshold,
+            ))
+        }
+
+        fn run_role_fusion(
+            &self,
+            role_mutex: &Mutex<Session>,
+            nms_props: &[crate::role_fusion::VisionProposal],
+            nodes: &[crate::a11y_context::AxNode],
+            orig_w: u32,
+            orig_h: u32,
+        ) -> Result<Vec<ImageRegion>, RedactError> {
+            use crate::role_fusion::{
+                featurize_frame_v46, forced_a11y_secret_regions, fuse_proposals_with_role_outputs,
+                BOX_FEAT_DIM_V46, MAX_NODES, MAX_PROPOSALS, NODE_FEAT_DIM, REL_FEAT_DIM,
+            };
+
+            let (bf, nf, rf, sorted_props) = featurize_frame_v46(nms_props, nodes, orig_w, orig_h);
+            if sorted_props.is_empty() {
+                return Ok(forced_a11y_secret_regions(nodes, orig_w, orig_h));
+            }
+
+            let box_arr = Array3::<f32>::from_shape_vec((1, MAX_PROPOSALS, BOX_FEAT_DIM_V46), bf)
+                .map_err(rt_err("role box_feats shape"))?;
+            let node_arr = Array3::<f32>::from_shape_vec((1, MAX_NODES, NODE_FEAT_DIM), nf)
+                .map_err(rt_err("role node_feats shape"))?;
+            let rel_arr =
+                Array4::<f32>::from_shape_vec((1, MAX_PROPOSALS, MAX_NODES, REL_FEAT_DIM), rf)
+                    .map_err(rt_err("role rel_feats shape"))?;
+
+            let mut r_session = role_mutex
+                .lock()
+                .map_err(|_| RedactError::Runtime("role_fusion session mutex poisoned".into()))?;
+            let outputs = r_session
+                .run(ort::inputs![
+                    "box_feats" => TensorRef::from_array_view(box_arr.view()).map_err(rt_err("role box_feats view"))?,
+                    "node_feats" => TensorRef::from_array_view(node_arr.view()).map_err(rt_err("role node_feats view"))?,
+                    "rel_feats" => TensorRef::from_array_view(rel_arr.view()).map_err(rt_err("role rel_feats view"))?
+                ])
+                .map_err(rt_err("role_fusion ort run"))?;
+
+            let mut keep_prob: Option<Vec<f32>> = None;
+            let mut epistemic_std: Option<Vec<f32>> = None;
+            let mut box_delta: Option<Vec<f32>> = None;
+            for (name, value) in outputs.iter() {
+                let arr = value
+                    .try_extract_array::<f32>()
+                    .map_err(rt_err("extract role output"))?;
+                let flat: Vec<f32> = arr.iter().copied().collect();
+                match name {
+                    "keep_prob" => keep_prob = Some(flat),
+                    "epistemic_std" => epistemic_std = Some(flat),
+                    "box_delta" => box_delta = Some(flat),
+                    _ => {}
+                }
+            }
+            let keep_prob = keep_prob
+                .ok_or_else(|| RedactError::Runtime("missing role keep_prob output".into()))?;
+            let epistemic_std = epistemic_std
+                .ok_or_else(|| RedactError::Runtime("missing role epistemic_std output".into()))?;
+            let box_delta = box_delta
+                .ok_or_else(|| RedactError::Runtime("missing role box_delta output".into()))?;
+
+            Ok(fuse_proposals_with_role_outputs(
+                &sorted_props,
+                &keep_prob,
+                &epistemic_std,
+                &box_delta,
+                nodes,
+                orig_w,
+                orig_h,
+                self.cfg.conf_threshold,
+            ))
         }
 
         /// Grow whole-frame `Secret` boxes over their wrapped continuation
@@ -508,44 +977,74 @@ mod imp {
         }
 
         /// Run the model over one window of `img` and return regions in
-        /// FULL-FRAME pixel coordinates. `ox`/`oy` is the window's origin.
-        fn infer_window(
+        /// FULL-FRAME pixel coordinates using an explicit score floor.
+        fn infer_window_at_floor(
             &self,
             img: &image::RgbImage,
             ox: u32,
             oy: u32,
             win_w: u32,
             win_h: u32,
+            min_floor: f32,
         ) -> Result<Vec<ImageRegion>, RedactError> {
-            let window;
-            let src: &image::RgbImage =
-                if ox == 0 && oy == 0 && win_w == img.width() && win_h == img.height() {
-                    img
-                } else {
-                    window = image::imageops::crop_imm(img, ox, oy, win_w, win_h).to_image();
-                    &window
-                };
-            let resized = image::imageops::resize(
-                src,
-                self.input_size,
-                self.input_size,
-                image::imageops::FilterType::Triangle,
-            );
+            let props = self.infer_window_proposals(img, ox, oy, win_w, win_h, min_floor)?;
+            Ok(props
+                .into_iter()
+                .map(|p| ImageRegion {
+                    bbox: p.bbox,
+                    label: p.label,
+                    score: p.score,
+                })
+                .collect())
+        }
 
-            // ImageNet mean/std → NCHW float32.
+        /// Run the model over one window of `img` and return full 12-class
+        /// [`crate::role_fusion::VisionProposal`]s in FULL-FRAME pixel coordinates.
+        fn infer_window_proposals(
+            &self,
+            img: &image::RgbImage,
+            ox: u32,
+            oy: u32,
+            win_w: u32,
+            win_h: u32,
+            min_floor: f32,
+        ) -> Result<Vec<crate::role_fusion::VisionProposal>, RedactError> {
+            let resized = if ox == 0 && oy == 0 && win_w == img.width() && win_h == img.height() {
+                image::imageops::resize(
+                    img,
+                    self.input_size,
+                    self.input_size,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                let sub = image::imageops::crop_imm(img, ox, oy, win_w, win_h);
+                image::imageops::resize(
+                    &*sub,
+                    self.input_size,
+                    self.input_size,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+
+            // ImageNet mean/std → contiguous planar NCHW float32 (auto-vectorized FMA).
             let s = self.input_size as usize;
-            let mean = [0.485f32, 0.456, 0.406];
-            let std = [0.229f32, 0.224, 0.225];
-            let mut input = Array4::<f32>::zeros((1, 3, s, s));
-            for (x, y, px) in resized.enumerate_pixels() {
-                let (xi, yi) = (x as usize, y as usize);
-                let r = px[0] as f32 / 255.0;
-                let g = px[1] as f32 / 255.0;
-                let b = px[2] as f32 / 255.0;
-                input[[0, 0, yi, xi]] = (r - mean[0]) / std[0];
-                input[[0, 1, yi, xi]] = (g - mean[1]) / std[1];
-                input[[0, 2, yi, xi]] = (b - mean[2]) / std[2];
+            let plane = s * s;
+            let mut nchw = vec![0.0f32; 3 * plane];
+            let (r_plane, rest) = nchw.split_at_mut(plane);
+            let (g_plane, b_plane) = rest.split_at_mut(plane);
+            const INV_STD: [f32; 3] = [
+                1.0 / (255.0 * 0.229),
+                1.0 / (255.0 * 0.224),
+                1.0 / (255.0 * 0.225),
+            ];
+            const NEG_MEAN_OVER_STD: [f32; 3] = [-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225];
+            for (i, px) in resized.as_raw().chunks_exact(3).enumerate() {
+                r_plane[i] = (px[0] as f32).mul_add(INV_STD[0], NEG_MEAN_OVER_STD[0]);
+                g_plane[i] = (px[1] as f32).mul_add(INV_STD[1], NEG_MEAN_OVER_STD[1]);
+                b_plane[i] = (px[2] as f32).mul_add(INV_STD[2], NEG_MEAN_OVER_STD[2]);
             }
+            let input = Array4::<f32>::from_shape_vec((1, 3, s, s), nchw)
+                .map_err(rt_err("rfdetr nchw shape"))?;
 
             let mut session = self
                 .session
@@ -581,20 +1080,22 @@ mod imp {
             // Per-class sigmoid (RF-DETR uses independent sigmoid, NOT softmax).
             // Best PII class per query (excluding the no-object channel).
             let stride = NUM_CLASSES + 1;
-            let mut out: Vec<ImageRegion> = Vec::new();
+            let mut out: Vec<crate::role_fusion::VisionProposal> = Vec::new();
             for q in 0..NUM_QUERIES {
                 let off = q * stride;
                 let mut best_class = 0usize;
                 let mut best_score = f32::NEG_INFINITY;
-                for c in 0..NUM_CLASSES {
+                let mut probs12 = [0.0f32; NUM_CLASSES];
+                for (c, slot) in probs12.iter_mut().enumerate() {
                     let lg = logits[off + c];
                     let p = 1.0 / (1.0 + (-lg).exp());
+                    *slot = p;
                     if p > best_score {
                         best_score = p;
                         best_class = c;
                     }
                 }
-                let floor = self.cfg.conf_threshold.max(CLASS_MIN_SCORE[best_class]);
+                let floor = min_floor.max(CLASS_MIN_SCORE[best_class]);
                 if best_score < floor {
                     continue;
                 }
@@ -612,10 +1113,11 @@ mod imp {
                 if w_px <= 0.0 || h_px <= 0.0 {
                     continue;
                 }
-                out.push(ImageRegion {
+                out.push(crate::role_fusion::VisionProposal {
                     bbox: [x1 as u32, y1 as u32, w_px as u32, h_px as u32],
                     label: CLASSES[best_class],
                     score: best_score,
+                    probs12,
                 });
             }
             Ok(out)
@@ -634,6 +1136,15 @@ mod imp {
     ///
     /// Tiles are 2×2 with ~20 % overlap so a PII string on a seam is still
     /// wholly inside at least one tile.
+    /// Tiling pays whenever the frame is desktop-sized (`>= 1024×768`, the
+    /// original 512px 2× / 1.5× threshold), even when `input_size` increases
+    /// to 640 or 768 so `1440×900`, `1512×982`, and `1920×1080` captures still
+    /// receive 2×2 quadrant magnification (matching `gen_preds.py`).
+    pub(super) fn should_tile_frame(orig_w: u32, orig_h: u32, input_size: u32) -> bool {
+        let tile_base = input_size.min(512);
+        orig_w >= tile_base * 2 && orig_h >= tile_base * 3 / 2
+    }
+
     pub(super) fn inference_windows(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
         let mut out = vec![(0, 0, w, h)];
         let (tw, th) = (w / 2, h / 2);
@@ -650,6 +1161,89 @@ mod imp {
             }
         }
         out
+    }
+
+    /// Select which 2×2 quadrant tiles (beyond the mandatory whole-frame pass)
+    /// actually need 2× magnification when accessibility bounds are available.
+    ///
+    /// When `nodes` lacks clean desktop viewport coverage (`< 4` bounded nodes,
+    /// e.g. canvas, remote desktop, VMs, or un-instrumented windows), all four
+    /// quadrant tiles run unconditionally — identical to pure-vision tiling.
+    ///
+    /// When `nodes` has clean bounds, quadrant tile `t` runs iff:
+    /// 1. Any whole-frame vision proposal (`score >= 0.08`) overlaps `t`, OR
+    /// 2. Any editable / password / credential-hinted AX control overlaps `t`, OR
+    /// 3. Any non-container AX node overlapping `t` shrinks below `9.0 px`
+    ///    vertical height in the `input_size × input_size` whole-frame pass.
+    pub(super) fn select_a11y_tile_windows(
+        orig_w: u32,
+        orig_h: u32,
+        input_size: u32,
+        nodes: &[crate::a11y_context::AxNode],
+        whole_frame_props: &[crate::role_fusion::VisionProposal],
+    ) -> Vec<(u32, u32, u32, u32)> {
+        let tiles: Vec<(u32, u32, u32, u32)> = inference_windows(orig_w, orig_h)
+            .into_iter()
+            .skip(1)
+            .collect();
+        if orig_w == 0 || orig_h == 0 {
+            return Vec::new();
+        }
+        let bounded_count = nodes
+            .iter()
+            .filter_map(|n| n.bounds)
+            .filter(|b| b.width > 0.0 && b.height > 0.0)
+            .count();
+        let has_viewport_span = nodes
+            .iter()
+            .filter_map(|n| n.bounds)
+            .any(|b| b.width >= 0.20);
+        if bounded_count < 4 || !has_viewport_span {
+            return tiles;
+        }
+
+        let rects_intersect =
+            |ax: u32, ay: u32, aw: u32, ah: u32, bx: u32, by: u32, bw: u32, bh: u32| -> bool {
+                let ax2 = ax.saturating_add(aw);
+                let ay2 = ay.saturating_add(ah);
+                let bx2 = bx.saturating_add(bw);
+                let by2 = by.saturating_add(bh);
+                ax < bx2 && bx < ax2 && ay < by2 && by < ay2
+            };
+
+        let eff_h_scale = orig_h.min(input_size.max(320)) as f32;
+        tiles
+            .into_iter()
+            .filter(|&(tx, ty, tw, th)| {
+                if whole_frame_props.iter().any(|p| {
+                    p.score >= 0.04
+                        && rects_intersect(
+                            tx, ty, tw, th, p.bbox[0], p.bbox[1], p.bbox[2], p.bbox[3],
+                        )
+                }) {
+                    return true;
+                }
+                let nx0 = tx as f32 / orig_w as f32;
+                let ny0 = ty as f32 / orig_h as f32;
+                let nx1 = (tx + tw) as f32 / orig_w as f32;
+                let ny1 = (ty + th) as f32 / orig_h as f32;
+
+                nodes.iter().any(|n| {
+                    let Some(b) = n.bounds else { return false };
+                    let bx1 = b.left + b.width;
+                    let by1 = b.top + b.height;
+                    if b.left >= nx1 || nx0 >= bx1 || b.top >= ny1 || ny0 >= by1 {
+                        return false;
+                    }
+                    if n.is_editable || n.is_password || n.has_cred_hint {
+                        return true;
+                    }
+                    // Leaf/line-sized node (< 8% screen height) that shrinks
+                    // below 9 px in the whole-frame input tensor needs zoom.
+                    b.height > 0.0 && b.height <= 0.08 && (b.height * eff_h_scale) < 9.0
+                })
+            })
+            .collect()
     }
 
     /// Greedy IoU suppression across tiles.
@@ -693,27 +1287,30 @@ mod imp {
             RFDETR_VERSION
         }
         async fn detect(&self, image_path: &Path) -> Result<Vec<ImageRegion>, RedactError> {
-            // Inference is synchronous CPU/GPU work; tell tokio so it
-            // doesn't starve other tasks. `block_in_place` works on
-            // any `&self` without 'static gymnastics — the runtime
-            // moves other work off this thread for the duration.
             tokio::task::block_in_place(|| self.infer(image_path))
+        }
+        async fn detect_with_a11y(
+            &self,
+            image_path: &Path,
+            ax_nodes: Option<&[crate::a11y_context::AxNode]>,
+        ) -> Result<Vec<ImageRegion>, RedactError> {
+            tokio::task::block_in_place(|| self.infer_with_a11y(image_path, ax_nodes))
         }
     }
 
-    fn detect_input_size(session: &Session) -> Option<u32> {
-        // inputs[0].shape is Vec<Option<i64>>-ish in ort 2.0-rc; use
-        // the last dim, fall back to None if it isn't a static int.
-        let shape = session.inputs().first()?.dtype();
-        let s = format!("{shape:?}");
-        // Cheap parse: look for a known square size in the shape.
-        // Keep this in sync with every shipped model: v8=320, v9=384,
-        // v11=512. Omitting the current model's size makes detection
-        // fall back to 384 and feed a wrong-sized tensor → ort "invalid
-        // dimensions for input" on every frame (silent redaction outage).
-        [320u32, 384, 512]
+    pub(super) fn parse_input_size_from_dtype_debug(s: &str) -> Option<u32> {
+        // Keep in sync with every shipped model: v8=320, v9=384,
+        // v11..v38=512, v39..v45=640, v46+/v54/V4=768. Omitting a shipped size
+        // falls back to 384 and feeds a wrong-sized tensor → ort dimension error.
+        [768u32, 640, 512, 384, 320]
             .into_iter()
             .find(|cand| s.contains(&cand.to_string()))
+    }
+
+    fn detect_input_size(session: &Session) -> Option<u32> {
+        let shape = session.inputs().first()?.dtype();
+        let s = format!("{shape:?}");
+        parse_input_size_from_dtype_debug(&s)
     }
 
     fn rt_err<E: std::fmt::Display>(ctx: &'static str) -> impl FnOnce(E) -> RedactError {
@@ -743,6 +1340,10 @@ impl RfdetrRedactor {
         Err(RedactError::Unavailable(
             "rfdetr adapter requires the `onnx-cpu` cargo feature".into(),
         ))
+    }
+
+    pub fn has_role_fusion(&self) -> bool {
+        false
     }
 }
 
@@ -856,9 +1457,157 @@ mod tests {
             conf_threshold: 0.3,
             tiled_inference: true,
             extend_wrapped_secrets: true,
+            role_model_path: None,
+            crop_verifier_model_path: None,
         };
         let res = RfdetrRedactor::load(cfg);
         assert!(matches!(res, Err(RedactError::Unavailable(_))));
+    }
+
+    #[cfg(feature = "onnx-cpu")]
+    #[test]
+    fn detect_input_size_recognizes_768_640_and_512_models() {
+        assert_eq!(
+            imp::parse_input_size_from_dtype_debug(
+                "Tensor { ty: Float32, dimensions: [1, 3, 768, 768] }"
+            ),
+            Some(768)
+        );
+        assert_eq!(
+            imp::parse_input_size_from_dtype_debug(
+                "Tensor { ty: Float32, dimensions: [1, 3, 640, 640] }"
+            ),
+            Some(640)
+        );
+        assert_eq!(
+            imp::parse_input_size_from_dtype_debug(
+                "Tensor { ty: Float32, dimensions: [1, 3, 512, 512] }"
+            ),
+            Some(512)
+        );
+    }
+
+    #[cfg(feature = "onnx-cpu")]
+    #[test]
+    fn v4_768_keeps_tiling_on_laptop_and_1080p_desktops() {
+        assert!(!imp::should_tile_frame(960, 720, 768));
+        for (w, h) in [
+            (1024, 768),
+            (1440, 900),
+            (1512, 982),
+            (1920, 1080),
+            (2560, 1440),
+        ] {
+            assert!(
+                imp::should_tile_frame(w, h, 768),
+                "{w}x{h} must tile at input_size=768 to match gen_preds.py"
+            );
+        }
+    }
+
+    #[cfg(feature = "onnx-cpu")]
+    #[test]
+    fn a11y_tile_pruning_skips_clean_ultrawide_tiles_and_zooms_hints_or_inputs() {
+        use crate::a11y_context::{AxNode, NormalizedBounds};
+        use crate::role_fusion::VisionProposal;
+
+        let mk_node = |l: f32, t: f32, w: f32, h: f32, editable: bool| AxNode {
+            role: if editable {
+                "AXTextField"
+            } else {
+                "AXStaticText"
+            }
+            .into(),
+            subrole: None,
+            landmark: "main".into(),
+            depth: 2,
+            parent_idx: 0,
+            bounds: Some(NormalizedBounds {
+                left: l,
+                top: t,
+                width: w,
+                height: h,
+            }),
+            is_editable: editable,
+            is_focused: editable,
+            is_selected: false,
+            is_password: false,
+            is_keyboard_focusable: editable,
+            has_cred_hint: false,
+        };
+
+        // 1. Sparse / missing AX coverage (< 4 nodes) -> runs all 4 quadrant tiles.
+        let sparse = vec![mk_node(0.0, 0.0, 1.0, 1.0, false)];
+        assert_eq!(
+            imp::select_a11y_tile_windows(2560, 1080, 768, &sparse, &[]).len(),
+            4
+        );
+
+        // 2. Clean 2560x1080 desktop with normal 16px text lines (16/1080 = 0.0148 -> 11.4px @768)
+        //    and zero vision proposals -> skips all 4 quadrant tiles (whole-frame only).
+        let clean_nodes = vec![
+            mk_node(0.0, 0.0, 1.0, 1.0, false),
+            mk_node(0.05, 0.10, 0.35, 0.015, false),
+            mk_node(0.05, 0.14, 0.35, 0.015, false),
+            mk_node(0.55, 0.20, 0.35, 0.015, false),
+            mk_node(0.55, 0.70, 0.35, 0.015, false),
+        ];
+        assert!(
+            imp::select_a11y_tile_windows(2560, 1080, 768, &clean_nodes, &[]).is_empty(),
+            "clean readable desktop frame with zero hints should run whole-frame only"
+        );
+
+        // 3. Editable input in bottom-right quadrant -> zooms only overlapping tile(s).
+        let mut with_input = clean_nodes.clone();
+        with_input.push(mk_node(0.80, 0.85, 0.15, 0.025, true));
+        let input_tiles = imp::select_a11y_tile_windows(2560, 1080, 768, &with_input, &[]);
+        assert_eq!(
+            input_tiles.len(),
+            1,
+            "only bottom-right quadrant should zoom"
+        );
+
+        // 4. Low-confidence whole-frame vision hint (score = 0.10) in top-left -> zooms top-left.
+        let hint = VisionProposal {
+            bbox: [100, 80, 140, 18],
+            label: SpanLabel::Secret,
+            score: 0.10,
+            probs12: [0.0; 12],
+        };
+        let hint_tiles = imp::select_a11y_tile_windows(2560, 1080, 768, &clean_nodes, &[hint]);
+        assert_eq!(
+            hint_tiles.len(),
+            1,
+            "only top-left quadrant should zoom on hint"
+        );
+    }
+
+    #[test]
+    fn shipped_model_constants_are_coherent() {
+        assert_eq!(RFDETR_VERSION, 130, "model bump must move the version");
+        assert!(
+            RfdetrConfig::default_model_path().ends_with(Path::new("rfdetr_v130a.onnx")),
+            "default filename must track RFDETR_VERSION"
+        );
+        assert!(
+            RfdetrConfig::HF_DOWNLOAD_URL.ends_with("/rfdetr_v130a.onnx"),
+            "download URL must track RFDETR_VERSION"
+        );
+        assert_eq!(
+            RfdetrConfig::EXPECTED_SHA256,
+            "32cb076c10bd1371d058cbb88717ba5afc60abb1baf7a862281a3d28f2d80f80"
+        );
+        assert_eq!(
+            RfdetrConfig::ROLE_EXPECTED_SHA256,
+            Some("5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789")
+        );
+        assert_eq!(CROP_VERIFIER_VERSION, 8);
+        assert!(RfdetrConfig::default_crop_verifier_model_path()
+            .ends_with(Path::new("pii_crop_verifier_v8.onnx")));
+        assert_eq!(
+            RfdetrConfig::CROP_VERIFIER_EXPECTED_SHA256,
+            Some("ef6b7ae61489ca6237a28124cd142c51dd9fb7532519000d0f95b25f25cc4258")
+        );
     }
 
     #[test]
@@ -866,7 +1615,7 @@ mod tests {
         let p = RfdetrConfig::default_model_path();
         let expected_suffix = Path::new(".screenpipe")
             .join("models")
-            .join("rfdetr_v38.onnx");
+            .join("rfdetr_v130a.onnx");
         assert!(
             p.ends_with(&expected_suffix),
             "default path {} should end with {}",
@@ -913,6 +1662,8 @@ mod tests {
                 conf_threshold: 0.3,
                 tiled_inference: true,
                 extend_wrapped_secrets: true,
+                role_model_path: None,
+                crop_verifier_model_path: None,
             };
             // This must return Err, not panic.
             let res = RfdetrRedactor::load(cfg);
@@ -934,7 +1685,7 @@ mod tests {
         // (Real download path is exercised by integration tests off
         // the unit-test harness.)
         let d = tempdir().unwrap();
-        let p = d.path().join("models").join("rfdetr_v38.onnx");
+        let p = d.path().join("models").join("rfdetr_v130a.onnx");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, b"not the real model").unwrap();
         let cfg = RfdetrConfig {
@@ -943,6 +1694,8 @@ mod tests {
             conf_threshold: 0.3,
             tiled_inference: true,
             extend_wrapped_secrets: true,
+            role_model_path: None,
+            crop_verifier_model_path: None,
         };
         // Wrong-checksum file → ensure_model_present tries to
         // download. Network may or may not be available in CI, so
@@ -954,6 +1707,30 @@ mod tests {
             assert!(
                 msg.contains("rfdetr") || msg.contains("checksum") || msg.contains("GET"),
                 "unexpected error variant: {msg}"
+            );
+        }
+    }
+
+    #[cfg(feature = "onnx-coreml")]
+    #[test]
+    fn disable_coreml_env_flag_parses_truthy_and_falsy_values() {
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(
+                imp::parse_disable_coreml_flag(Some(truthy)),
+                "expected truthy for {truthy:?}"
+            );
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert!(
+                !imp::parse_disable_coreml_flag(falsy),
+                "expected falsy for {falsy:?}"
             );
         }
     }

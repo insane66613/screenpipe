@@ -8,7 +8,6 @@ import React, { useEffect, useState, useRef, Suspense, useCallback } from "react
 import {
   TimerReset,
   Plus,
-  Brain,
   MonitorPlay,
   PanelLeftClose,
   PanelLeftOpen,
@@ -62,10 +61,10 @@ import { usePlatform } from "@/lib/hooks/use-platform";
 import { useIsFullscreen } from "@/lib/hooks/use-is-fullscreen";
 import { FeedbackSection } from "@/components/settings/feedback-section";
 import { PipeStoreView } from "@/components/pipe-store";
-import { BrainSection } from "@/components/settings/brain-section";
 import { ConnectionsSection } from "@/components/settings/connections-section";
 import { MeetingNotesSection } from "@/components/meeting-notes";
 import { StandaloneChat } from "@/components/standalone-chat";
+import { MemoryStatusNotice } from "@/components/memory-status-notice";
 import { ChatSidebar } from "@/components/chat-sidebar";
 import { ChatHistoryView } from "@/components/chat/chat-history-view";
 import { mountPiEventRouter } from "@/lib/stores/pi-event-router";
@@ -73,6 +72,7 @@ import { mountPipeRunRecorder } from "@/lib/events/pipe-run-recorder";
 import { mountPipeWatchWriter } from "@/lib/events/pipe-watch-writer";
 import { useRecordingStorage } from "@/lib/hooks/use-recording-storage";
 import { RecordingStatus, type RecordingDevice } from "@/components/recording-status";
+import { getRecordingAttention } from "@/lib/recording-attention";
 import { StarredTimeline } from "@/components/starred-sessions/starred-timeline";
 import Timeline from "@/components/rewind/timeline";
 import {
@@ -85,6 +85,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { useHealthCheck } from "@/lib/hooks/use-health-check";
 import { useRunningPipes } from "@/lib/hooks/use-running-pipes";
+import { isLocalWorkflowTask } from "@/lib/workflows/task-names";
 import { commands } from "@/lib/utils/tauri";
 import { getE2eSeedFlags } from "@/lib/e2e/native";
 import { shouldAcceptTitleSource } from "@/lib/utils/chat-title";
@@ -116,7 +117,6 @@ import {
 import { PlanExpirationNotice } from "@/components/plan-expiration-notice";
 import { getEnterpriseAccount, type AppUser } from "@/lib/app-entitlement";
 import { useTeamSummary } from "@/lib/hooks/use-team-summary";
-import { ONBOARDING_BRAIN_HANDOFF_EVENT } from "@/lib/live-views/onboarding-activation";
 import { ActivityLedger } from "@/components/activity-ledger";
 import { ShortcutKeycap } from "@/components/shortcut-keycap";
 import { ExperimentalShortcutGuide } from "@/components/shortcut-guide";
@@ -139,13 +139,14 @@ import { SidebarFooter } from "@/components/sidebar-footer";
 import { WorkflowsHelpDialog } from "@/components/workflows/workflows-help-dialog";
 import { navigationProductMode } from "@/lib/workflows/navigation";
 import { IntegratedWorkflows } from "@/components/workflows/integrated-workflows";
+import { BusinessTeamRecordingCard } from "@/components/workflows/business-team-recording-card";
 import { useWorkflowsRolloutEnabled } from "@/lib/workflows/rollout";
 import { readProductMode, saveProductMode } from "@/lib/workflows/entry-preference";
 import { useGT } from "gt-react";
 import { useUiLocale as useLocale } from "@/lib/i18n/provider";
 
 
-type MainSection = "home" | "timeline" | "activity" | "brain" | "pipes" | "connections" | "meetings" | "help";
+type MainSection = "home" | "timeline" | "activity" | "pipes" | "connections" | "meetings" | "help";
 const TRIAL_ACTIVATION_ALLOWED_SECTIONS = new Set<MainSection>([
   "home",
   "timeline",
@@ -160,10 +161,8 @@ type ConnectionFocusRequest = {
 
 // All valid URL sections for the home page
 const ALL_SECTIONS = [
-  "home", "timeline", "activity", "pipes", "help", "brain", "connections", "meetings", "history",
+  "home", "timeline", "activity", "pipes", "help", "connections", "meetings", "history",
   "feedback", // backwards compat → maps to "help"
-  "memories", // backwards compat → maps to "brain"
-  "artifacts", // backwards compat → maps to "brain"
 ];
 
 // Settings sections that should redirect to /settings. Sourced from
@@ -222,8 +221,6 @@ function HomeContent() {
     history: "push",
     parse: (value) => {
       if (value === "feedback") return "help"; // backwards compat
-      if (value === "memories") return "brain"; // backwards compat — renamed to brain
-      if (value === "artifacts") return "brain"; // backwards compat — artifacts merged into brain
       // Settings sections redirect to /settings page
       if (isSettingsRoute(value)) return value; // handled by redirect effect below
       return ALL_SECTIONS.includes(value) ? value : "home";
@@ -331,9 +328,10 @@ function HomeContent() {
   // recovery and the first-run guide must never compete (#5407). The guide
   // isn't lost: `firstRunGuidePending` is React state, so it appears once
   // health recovers.
-  const { health, isServerDown } = useHealthCheck();
+  const { health, isServerStarting, isServerDown, fetchHealth } = useHealthCheck();
+  const waitingForRecorder = isServerStarting === null || isServerStarting === true;
   const captureUnhealthy =
-    isServerDown || health?.status === "unhealthy" || health?.status === "error";
+    waitingForRecorder || isServerDown || health?.status === "unhealthy" || health?.status === "error";
   const showFirstRunGuide = shouldShowFirstRunGuide({
     isSettingsLoaded,
     e2eSeedFlags,
@@ -351,6 +349,7 @@ function HomeContent() {
   const enterpriseAccount = getEnterpriseAccount(settings.user);
   const teamEntry = useTeamSummary({
     token: settings.user?.token,
+    clerkId: settings.user?.clerk_id,
     enabled: isSettingsLoaded && isManagedDeploymentResolved && !trialActivationLocked && !isSectionHidden("team") && !isSectionHidden("account"),
     enterprise: isManagedDeployment || Boolean(enterpriseAccount?.team_id),
     orgName: isManagedDeployment ? policy.orgName : enterpriseAccount?.org_name,
@@ -366,7 +365,7 @@ function HomeContent() {
   const workflowsActive = workflowsAvailable && requestedMode === "workflows";
   useEffect(() => { if (workflowsActive) setWorkflowsVisited(true); }, [workflowsActive]);
   const runningPipes = useRunningPipes();
-  const runningPipeCount = runningPipes.length;
+  const runningPipeCount = runningPipes.filter(pipe => !isLocalWorkflowTask(pipe.pipeName)).length;
   const selectChatConversation = useCallback((id: string) => {
     setActiveSection("home");
     useChatStore.getState().actions.setCurrent(id);
@@ -558,12 +557,16 @@ function HomeContent() {
   }, [activeSection]);
 
   // Sidebar collapse state (persisted in localStorage)
+  const [showRecordingControls, setShowRecordingControls] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [teamPromoDismissed, setTeamPromoDismissed] = useState(false);
 
   useEffect(() => {
     const stored = localStorage.getItem("sidebar-collapsed");
-    if (stored === "true") setSidebarCollapsed(true);
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("recordingControls") === "1") {
+      setShowRecordingControls(true);
+    } else if (stored === "true") setSidebarCollapsed(true);
     if (localStorage.getItem("team-promo-dismissed") === "true") setTeamPromoDismissed(true);
   }, []);
 
@@ -1113,6 +1116,7 @@ function HomeContent() {
             <StarredTimeline showStrip />
             <div className="min-h-0 flex-1">
               <NativeTimeline
+                waitingForRecorder={waitingForRecorder}
                 fallback={
                   <Timeline embedded onDismiss={() => { void setActiveSection("home"); }} />
                 }
@@ -1131,11 +1135,11 @@ function HomeContent() {
       case "activity":
         return (
           <ActivityLedger
+            waitingForRecorder={waitingForRecorder}
+            recorderConnected={Boolean(health) && !waitingForRecorder && !isServerDown && health?.status !== "error" && health?.status !== "degraded"}
             onOpenArtifact={() => setActivityReturnVisible(true)}
           />
         );
-      case "brain":
-        return <BrainSection />;
       case "pipes":
         return <PipeStoreView />;
       case "connections":
@@ -1192,14 +1196,13 @@ function HomeContent() {
     meetings: { label: ui("Meetings"), icon: <CalendarClock className="h-3.5 w-3.5" /> },
     timeline: { label: ui("Timeline"), icon: <MonitorPlay className="h-3.5 w-3.5" /> },
     activity: { label: ui("Activity"), icon: <ListTree className="h-3.5 w-3.5" /> },
-    brain: { label: ui("Library"), icon: <Brain className="h-3.5 w-3.5" /> },
     pipes: { label: ui("Automations"), icon: <TimerReset className="h-3.5 w-3.5" /> },
     connections: { label: ui("Connections"), icon: <Plug className="h-3.5 w-3.5" /> },
   };
 
   const sidebarLayout = normalizeSidebarNavLayout(settings.sidebarNavLayout);
   const availableSidebarIds = (Object.keys(SIDEBAR_SECTION_DEFS) as SidebarNavId[])
-    .filter((id) => !isSectionHidden(id) && !(id === "brain" && isSectionHidden("memories")))
+    .filter((id) => !isSectionHidden(id))
     // Timeline can be turned off in Display settings — when it is, drop it from
     // the sidebar entirely (the "Timeline Disabled" placeholder was poor UX).
     .filter((id) => !(id === "timeline" && (settings.disableTimeline ?? false)));
@@ -1215,22 +1218,58 @@ function HomeContent() {
 
   // Chat and Workflows share the same recorder state, events and controls.
   const recordingStorage = useRecordingStorage(isCapturePaused);
+  const recordingAttention = getRecordingAttention({ health, isServerStarting, isServerDown });
+  const allCaptureDisabled = !!(settings.disableAudio && settings.disableVision);
+  const checkRecorder = async () => {
+    await Promise.all([fetchHealth(), refreshRecordingDevices()]);
+  };
+  const restartRecorder = async () => {
+    const result = await commands.overlayRestartRecording();
+    if (result.status === "error") throw new Error(result.error);
+    await checkRecorder();
+  };
+  const openScreenPermission = () => {
+    void commands.openPermissionSettings("screenRecording").catch(() =>
+      toast({ title: ui("Could not open System Settings"), variant: "destructive" })
+    );
+  };
+  const openRecordingSettings = () => openSettings("recording");
+  const openStorageSettings = () => openSettings("storage");
   const recordingStatusProps = {
+    onOpenRequestHandled: () => setShowRecordingControls(false),
+    attention: recordingAttention,
     storageWarning: recordingStorage.warning,
     storageChecking: recordingStorage.checking,
     storageError: recordingStorage.error,
     onRefreshStorage: recordingStorage.refresh,
-    onOpenStorageSettings: () => openSettings("storage"),
+    onOpenStorageSettings: openStorageSettings,
     devices: recordingDevices,
     onDevicesChange: setRecordingDevices,
     meetingActive: meetingState.active ?? false,
     onPauseRecording: pauseRecording,
     onResumeRecording: resumeRecording,
     isGloballyPaused: isCapturePaused,
-    onRefreshDevices: refreshRecordingDevices,
-    allCaptureDisabled: !!(settings.disableAudio && settings.disableVision),
-    onOpenRecordingSettings: () => openSettings("recording"),
+    onRefreshDevices: checkRecorder,
+    allCaptureDisabled,
+    onOpenScreenPermission: openScreenPermission,
+    onOpenRecordingSettings: openRecordingSettings,
   };
+  const captureFault = recordingAttention === "screen-permission" ||
+    recordingAttention === "screen-stalled" || recordingAttention === "audio-stalled";
+  const memoryNoticeState = recordingStorage.warning && !allCaptureDisabled
+    ? "low-storage"
+    : captureFault && (isCapturePaused || allCaptureDisabled) ? undefined : recordingAttention;
+  const memoryStatusNotice = !workflowsActive && isSettingsLoaded && !trialActivationLocked && (
+    <MemoryStatusNotice
+      state={memoryNoticeState}
+      recorderStarting={isServerStarting === true}
+      onCheck={checkRecorder}
+      onOpenRecording={openRecordingSettings}
+      onRestartRecording={meetingState.active ? undefined : restartRecorder}
+      onOpenPermission={openScreenPermission}
+      onOpenStorage={openStorageSettings}
+    />
+  );
 
   const persistSidebarLayout = (next: ReturnType<typeof normalizeSidebarNavLayout>) => {
     void updateSettings({ sidebarNavLayout: next });
@@ -1294,6 +1333,11 @@ function HomeContent() {
   useTauriEvent<{ url: string }>("navigate", (event) => {
     const url = new URL(event.payload.url, window.location.origin);
     const section = url.searchParams.get("section");
+    if (url.searchParams.get("recordingControls") === "1") {
+      setSidebarCollapsed(false);
+      setShowRecordingControls(true);
+      void refreshRecordingDevices();
+    }
     const reviewKey = url.searchParams.get("reviewRequest");
     if (reviewKey && reviewKey === sessionStorage.getItem("screenpipe:last-workflow-review-request")) return;
     // Shared destinations never change the saved workspace preference.
@@ -1314,9 +1358,6 @@ function HomeContent() {
       const mapped = section === "feedback" ? "help" : section;
       if (ALL_SECTIONS.includes(mapped)) {
         setActiveSection(mapped);
-        if (mapped === "brain") {
-          window.dispatchEvent(new Event(ONBOARDING_BRAIN_HANDOFF_EVENT));
-        }
       }
     }
   });
@@ -1326,8 +1367,7 @@ function HomeContent() {
     activeSection === "timeline" ||
     activeSection === "activity" ||
     activeSection === "meetings" ||
-    activeSection === "history" ||
-    activeSection === "brain";
+    activeSection === "history";
 
   const trialActivationContent = (() => {
     if (!trialActivationLocked || activeSection !== "home") return null;
@@ -1580,7 +1620,7 @@ function HomeContent() {
             )}
 
             {!sidebarCollapsed && (
-              <RecordingStatus {...recordingStatusProps} isTranslucent={isTranslucent} />
+              <RecordingStatus {...recordingStatusProps} openRequested={showRecordingControls && !workflowsActive} isTranslucent={isTranslucent} />
             )}
           </div>
 
@@ -1723,11 +1763,15 @@ function HomeContent() {
                   chatShortcutsEnabled={!workflowsActive && activeSection === "home"}
                   sidebarCollapsed={sidebarCollapsed}
                   firstRunLearningEnabled={!workflowsActive && activeSection === "home"}
+                  statusNotice={activeSection === "home" ? memoryStatusNotice : undefined}
                 />
               </div>
             )}
 
             {/* Non-chat sections render on top when active. */}
+            {activeSection !== "home" &&
+              !(activeSection === "timeline" && waitingForRecorder && memoryNoticeState === "connecting") &&
+              memoryStatusNotice}
             {activeSection !== "home" && (
               isFullHeight ? (
                 <div className="flex-1 min-h-0 overflow-hidden">
@@ -1762,10 +1806,13 @@ function HomeContent() {
 
           </div>
 
-          {workflowsAvailable && (workflowsActive || workflowsVisited) && <div className={cn("flex-1 min-w-0 h-full", !workflowsActive && "hidden")}><IntegratedWorkflows active={workflowsActive} fullscreen={isFullscreen} onModeChange={changeMode} recordingStatus={<RecordingStatus {...recordingStatusProps} />}
-            navigationFooter={({ openKeyboardShortcuts }) => <SidebarFooter isTranslucent={isTranslucent} teamToken={settings.user?.token} teamEntry={teamEntry} onTeam={openTeam} onSettings={() => openSettings()}
-              onHelp={() => { void setActiveSection("help"); }} onKeyboardShortcuts={openKeyboardShortcuts}
-              hideHelp={isSectionHidden("help")} trialActivationLocked={trialActivationLocked} />} /></div>}
+          {workflowsAvailable && (workflowsActive || workflowsVisited) && <div className={cn("flex-1 min-w-0 h-full", !workflowsActive && "hidden")}><IntegratedWorkflows active={workflowsActive} fullscreen={isFullscreen} onModeChange={changeMode} recordingStatus={<RecordingStatus {...recordingStatusProps} openRequested={showRecordingControls && workflowsActive} />}
+            navigationFooter={({ openKeyboardShortcuts }) => <>
+              {!isManagedDeployment && <BusinessTeamRecordingCard isTranslucent={isTranslucent} teamEntry={teamEntry} user={settings.user} />}
+              <SidebarFooter isTranslucent={isTranslucent} teamToken={settings.user?.token} teamEntry={teamEntry} onTeam={openTeam} onSettings={() => openSettings()}
+                onHelp={() => { void setActiveSection("help"); }} onKeyboardShortcuts={openKeyboardShortcuts}
+                hideHelp={isSectionHidden("help")} trialActivationLocked={trialActivationLocked} />
+            </>} /></div>}
           <WorkflowsHelpDialog open={workflowsActive && (activeSection === "help" || activeSection === "feedback") && !isSectionHidden("help")}
             onOpenChange={open => { if (!open) void setActiveSection("home"); }} />
           {!workflowsActive && showFirstRunGuide && (

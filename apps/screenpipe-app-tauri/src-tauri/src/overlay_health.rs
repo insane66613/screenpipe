@@ -664,7 +664,7 @@ pub async fn on_tick(
 }
 
 /// True when either overlay surface is currently on screen.
-fn overlay_visible(app: &tauri::AppHandle) -> bool {
+pub(crate) fn overlay_visible(app: &tauri::AppHandle) -> bool {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         if crate::native_shortcut_reminder::is_reminder_visible() {
@@ -680,7 +680,7 @@ fn overlay_visible(app: &tauri::AppHandle) -> bool {
 /// screen (issue #5127: "if hidden — show whatever visible"). Recovery puts it
 /// back via the `auto_revealed` flag.
 async fn reveal_overlay_if_hidden(app: &tauri::AppHandle) {
-    if overlay_visible(app) {
+    if crate::commands::shortcut_overlay_suppressed_by_policy() || overlay_visible(app) {
         return;
     }
     // Take responsibility for re-hiding only when this reveal overrides the

@@ -39,6 +39,15 @@ mod tests {
     }
 
     async fn setup_test_app() -> (Router, Arc<DatabaseManager>) {
+        let db = Arc::new(
+            DatabaseManager::new("sqlite::memory:", Default::default())
+                .await
+                .unwrap(),
+        );
+        (test_router(Arc::clone(&db)).await, db)
+    }
+
+    async fn test_router(db: Arc<DatabaseManager>) -> Router {
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -47,12 +56,6 @@ mod tests {
             "screenpipe-endpoint-test-{}-{unique_suffix}",
             std::process::id()
         ));
-
-        let db = Arc::new(
-            DatabaseManager::new("sqlite::memory:", Default::default())
-                .await
-                .unwrap(),
-        );
 
         let audio_manager = Arc::new(
             AudioManagerBuilder::new()
@@ -76,7 +79,7 @@ mod tests {
 
         let router = app.create_router().await;
         init();
-        (router, db)
+        router
     }
 
     #[tokio::test]
@@ -390,6 +393,99 @@ mod tests {
         assert_eq!(value["data"][0]["revision"], 2);
     }
 
+    #[tokio::test]
+    async fn starred_api_commits_raw_ledger_while_sqlite_writer_is_stalled() {
+        struct ResetLedger;
+        impl Drop for ResetLedger {
+            fn drop(&mut self) {
+                screenpipe_core::raw_capture_ledger::disable();
+            }
+        }
+        let _reset = ResetLedger;
+        let spool = tempfile::tempdir().unwrap();
+        screenpipe_core::raw_capture_ledger::configure(
+            spool.path().to_path_buf(),
+            "workspace-stalled".into(),
+            "sp_device_v1_0123456789abcdef0123456789abcdef".into(),
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DatabaseManager::new(
+                dir.path().join("stalled.db").to_str().unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let app = test_router(Arc::clone(&db)).await;
+
+        // Hold an active SQLite write lock so any synchronous DB write would stall.
+        let held_writer = db.begin_immediate_with_retry().await.unwrap();
+
+        let now = Utc::now();
+        let id = uuid::Uuid::new_v4().to_string();
+        let make_post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/starred-sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let star_resp = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            app.clone().oneshot(make_post(serde_json::json!({
+                "id": id,
+                "start": now,
+                "end": now + Duration::minutes(30),
+                "hd_requested": false,
+                "revision": 0,
+            }))),
+        )
+        .await
+        .expect("POST /starred-sessions must not block on stalled SQLite")
+        .unwrap();
+        assert_eq!(star_resp.status(), StatusCode::OK);
+
+        let end_at = now + Duration::seconds(1);
+        let unstar_resp = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            app.clone().oneshot(make_post(serde_json::json!({
+                "id": id,
+                "start": now,
+                "end": end_at,
+                "hd_requested": false,
+                "revision": 1,
+            }))),
+        )
+        .await
+        .expect("unstar must not block on stalled SQLite")
+        .unwrap();
+        assert_eq!(unstar_resp.status(), StatusCode::OK);
+
+        // Both star and unstar are already committed to raw_capture_ledger while SQLite is still locked.
+        let pending = screenpipe_core::raw_capture_ledger::pending().unwrap();
+        assert_eq!(pending.len(), 2);
+
+        // Release SQLite lock and verify independent background sync catches up.
+        drop(held_writer);
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                if let Ok(Some(row)) = db.get_starred_session(&id).await {
+                    if row.revision == 2 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background SQLite sync catches up once writer lock releases");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn exact_frame_read_error_is_retryable_and_recovers_without_substitution() {
@@ -493,6 +589,98 @@ mod tests {
         assert_eq!(fallback.status(), StatusCode::OK);
         let bytes = to_bytes(fallback.into_body(), usize::MAX).await.unwrap();
         assert_eq!(bytes.as_ref(), std::fs::read(&other).unwrap());
+    }
+
+    #[tokio::test]
+    async fn exact_frame_distinguishes_retention_missing_video_and_still_present_media() {
+        let (app, db) = setup_test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let timestamp = Utc::now() - Duration::days(5);
+        let mut ids = Vec::new();
+        for (device, name, contents) in [
+            ("evicted", "evicted.mp4", None),
+            ("missing", "missing.mp4", None),
+            ("present", "present.mp4", Some(&b"still here"[..])),
+        ] {
+            let video = dir.path().join(name);
+            if let Some(contents) = contents {
+                std::fs::write(&video, contents).unwrap();
+            }
+            db.insert_video_chunk(video.to_str().unwrap(), device)
+                .await
+                .unwrap();
+            let frame_time = if device == "evicted" {
+                timestamp - Duration::hours(1)
+            } else {
+                timestamp
+            };
+            ids.push(
+                db.insert_frame(device, Some(frame_time), None, None, None, false, Some(0))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let result = db
+            .evict_media_in_range(
+                timestamp - Duration::hours(2),
+                timestamp - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.video_chunks_evicted, 1);
+        for (id, status, reason) in [
+            (ids[0], StatusCode::NOT_FOUND, "frame_media_unavailable"),
+            (ids[1], StatusCode::GONE, "video_file_missing"),
+            (ids[2], StatusCode::GONE, "video_corrupted"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/frames/{id}?fallback=false"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["frame_id"], id);
+            assert_eq!(body["error_type"], reason);
+        }
+        db.configure_release(&screenpipe_db::privacy_release::ReleasePolicy {
+            identity: "retention-exact-frame-test".into(),
+            images: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let protected = test_router(db).await;
+        for (id, status, code) in [
+            (ids[0], StatusCode::NOT_FOUND, "frame_media_unavailable"),
+            (ids[2], StatusCode::SERVICE_UNAVAILABLE, "privacy_pending"),
+        ] {
+            let response = protected
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/frames/{id}?fallback=false"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body["error_type"].as_str().or(body["code"].as_str()),
+                Some(code)
+            );
+        }
     }
 
     #[tokio::test]

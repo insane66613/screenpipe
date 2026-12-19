@@ -92,15 +92,10 @@ dirs = { workspace = true }
 # Password input (no-echo for vault CLI)
 rpassword = "5"
 
-# Client http
-reqwest = { workspace = true }
+# Client http and WebSocket
+reqwest = { workspace = true, features = ["stream"] }
+tokio-tungstenite = { workspace = true, features = ["native-tls"] }
 
-# Tinfoil enclave attestation: AMD SEV-SNP attestation + Sigstore code-provenance
-# verification + TLS cert pinning for the privacy-filter PII redaction service
-# (see src/privacy_filter.rs). Without this, a MITM or compromised CA could
-# observe unredacted text on its way to the enclave.
-# Upstream tinfoilsh/tinfoil-rs main, post-#21 (the ring-backend fix).
-tinfoil = { workspace = true }
 
 # base64
 base64 = { workspace = true }
@@ -153,7 +148,6 @@ chrono-tz = "0.10"
 env_logger = { workspace = true }
 serial_test = "3.2.0"
 tempfile = { workspace = true }
-tokio-tungstenite = { workspace = true }
 tower = { version = "0.4", features = ["util"] }
 tiktoken-rs = "0.11.0"
 wiremock = { workspace = true }

@@ -55,8 +55,8 @@ use crate::{
     segmentation::segmentation_manager::SegmentationManager,
     transcription::{
         engine::{TranscriptionEngine, TranscriptionSession},
-        handle_new_transcript,
-        stt::{process_audio_input, SAMPLE_RATE},
+        handle_new_transcript_with_optional_db,
+        stt::{process_audio_input_with_optional_db, SAMPLE_RATE},
         whisper::model::get_cached_whisper_model_path,
     },
     utils::{audio::resample, ffmpeg::write_audio_to_new_file},
@@ -199,7 +199,7 @@ pub struct AudioManager {
     device_manager: Arc<DeviceManager>,
     segmentation_manager: Arc<SegmentationManager>,
     status: Arc<RwLock<AudioManagerStatus>>,
-    db: Arc<DatabaseManager>,
+    db: Option<Arc<DatabaseManager>>,
     vad_engine: Arc<Mutex<Box<dyn VadEngine + Send>>>,
     recording_handles: Arc<RecordingHandlesMap>,
     recording_sender: Arc<flume::Sender<AudioInput>>,
@@ -370,6 +370,13 @@ fn runtime_transcription_config_matches(
 
 impl AudioManager {
     pub async fn new(options: AudioManagerOptions, db: Arc<DatabaseManager>) -> Result<Self> {
+        Self::new_with_optional_db(options, Some(db)).await
+    }
+
+    pub(super) async fn new_with_optional_db(
+        options: AudioManagerOptions,
+        db: Option<Arc<DatabaseManager>>,
+    ) -> Result<Self> {
         let effective_windows_input_aec_enabled =
             options.windows_input_aec_enabled && !options.screenpipe_aec_enabled;
         let effective_macos_input_vpio_enabled =
@@ -389,7 +396,8 @@ impl AudioManager {
                 "screenpipe-audio: macOS VoiceProcessingIO (AEC) enabled in settings (default input only)"
             );
         }
-        let segmentation_manager = Arc::new(SegmentationManager::new(options.is_disabled).await?);
+        let segmentation_manager =
+            Arc::new(SegmentationManager::new(options.is_disabled || db.is_none()).await?);
         let status = RwLock::new(AudioManagerStatus::Stopped);
         let vad_engine: Arc<Mutex<Box<dyn VadEngine + Send>>> = if options.is_disabled {
             Arc::new(Mutex::new(Box::new(WebRtcVad::new())))
@@ -534,6 +542,39 @@ impl AudioManager {
         self.on_transcription_insert = Some(cb);
     }
 
+    #[doc(hidden)]
+    pub fn force_speech_vad_for_test(&mut self) {
+        struct AlwaysSpeechVad;
+        impl VadEngine for AlwaysSpeechVad {
+            fn is_voice_segment(&mut self, _: &[f32]) -> Result<bool> {
+                Ok(true)
+            }
+            fn audio_type(&mut self, _: &[f32]) -> Result<vad_rs::VadStatus> {
+                Ok(vad_rs::VadStatus::Speech)
+            }
+            fn set_speech_threshold(&mut self, _: Option<f32>) {}
+        }
+        self.vad_engine = Arc::new(Mutex::new(Box::new(AlwaysSpeechVad)));
+    }
+
+    #[doc(hidden)]
+    pub async fn start_central_handlers_for_test(
+        &self,
+    ) -> Result<(JoinHandle<()>, JoinHandle<()>)> {
+        Ok((
+            self.start_audio_receiver_handler().await?,
+            self.start_transcription_receiver_handler().await?,
+        ))
+    }
+
+    #[doc(hidden)]
+    pub async fn send_audio_input_for_test(&self, input: AudioInput) {
+        self.recording_sender
+            .send_async(input)
+            .await
+            .expect("recording_sender open");
+    }
+
     pub async fn start(&self) -> Result<()> {
         if self.options.read().await.is_disabled {
             info!("audio manager start skipped because audio capture is disabled");
@@ -557,35 +598,39 @@ impl AudioManager {
         *recording_receiver_handle = Some(self.start_audio_receiver_handler().await?);
         let self_arc = Arc::new(self.clone());
 
-        {
+        if let Some(db) = &self.db {
             let mut meeting_streaming_handle = self.meeting_streaming_handle.write().await;
             if meeting_streaming_handle.is_none() {
-                let config = self.options.read().await.meeting_streaming.clone();
+                let options = self.options.read().await;
+                let config = options.meeting_streaming.clone();
+                let pii_removal_scope = options.effective_pii_removal_scope();
+                drop(options);
                 let audio_rx = self.meeting_audio_tap.subscribe();
                 *meeting_streaming_handle = Some(start_meeting_streaming_loop(
                     config,
                     self.meeting_audio_tap.clone(),
                     audio_rx,
-                    self.db.clone(),
+                    db.clone(),
                     self.engine.clone(),
                     self.on_transcription_insert.clone(),
+                    pii_removal_scope,
                 ));
             }
-        }
 
-        // Durable pending chunks exist in both realtime and batch mode: silence,
-        // provider failures, or interrupted writes must recover after restart.
-        *self.reconciliation_handle.write().await = Some(self.start_reconciliation_handler().await);
+            // Durable pending chunks exist in both DB modes: silence, provider
+            // failures, or interrupted writes must recover after restart.
+            *self.reconciliation_handle.write().await =
+                Some(self.start_reconciliation_handler(db.clone()).await);
+        }
 
         start_device_monitor(self_arc.clone(), self.device_manager.clone()).await?;
 
-        // Seed known speakers from DB on startup
-        seed_speakers_from_db(&self.db, &self.segmentation_manager).await;
+        if let Some(db) = &self.db {
+            seed_speakers_from_db(db, &self.segmentation_manager).await;
 
-        // Subscribe to meeting events for calendar-assisted speaker diarization
-        {
+            // Subscribe to meeting events for calendar-assisted speaker diarization.
             let seg_mgr = self.segmentation_manager.clone();
-            let db = self.db.clone();
+            let db = db.clone();
             tokio::spawn(async move {
                 run_meeting_speaker_constraint_loop(seg_mgr, db).await;
             });
@@ -596,8 +641,7 @@ impl AudioManager {
         Ok(())
     }
 
-    async fn start_reconciliation_handler(&self) -> JoinHandle<()> {
-        let db = self.db.clone();
+    async fn start_reconciliation_handler(&self, db: Arc<DatabaseManager>) -> JoinHandle<()> {
         let engine_ref = self.engine.clone();
         let on_insert_bg = self.on_transcription_insert.clone();
         let options_ref = self.options.clone();
@@ -639,6 +683,7 @@ impl AudioManager {
                         let opts = options_ref.read().await;
                         let audio_engine = opts.transcription_engine.clone();
                         let batch_max_dur = opts.batch_max_duration_secs;
+                        let pii_removal_scope = opts.effective_pii_removal_scope();
                         info!(mode = ?opts.transcription_mode, engine = %audio_engine, "reconciliation: starting pending audio recovery");
                         drop(opts);
 
@@ -651,6 +696,7 @@ impl AudioManager {
                             output_path_bg.as_deref(),
                             batch_max_dur,
                             Some(metrics_bg.clone()),
+                            pii_removal_scope,
                         )
                         .await;
                         let count = sweep.processed_chunks;
@@ -1463,6 +1509,7 @@ impl AudioManager {
         let is_batch_mode = options.transcription_mode == TranscriptionMode::Batch;
         let audio_capture_mode = options.audio_capture_mode.clone();
         let batch_max_duration_secs = options.batch_max_duration_secs;
+        let pii_removal_scope = options.effective_pii_removal_scope();
         let filter_music = options.filter_music;
         // apply_options takes the build gate before options.write(). Never carry
         // this read guard into get_or_create_transcription_engine(), which takes
@@ -1504,9 +1551,7 @@ impl AudioManager {
         let mut session = match engine.create_session() {
             Ok(session) => session,
             Err(error) => {
-                warn!(
-                    "transcription session unavailable ({error}); audio receiver will continue and recorded audio remains queued for reconciliation"
-                );
+                warn!(%error, recovery_enabled = db.is_some(), "transcription session unavailable; audio receiver will continue");
                 TranscriptionSession::Disabled
             }
         };
@@ -1580,9 +1625,9 @@ impl AudioManager {
                     }
                 }
 
-                // ALWAYS persist audio to disk immediately, before any deferral.
-                // This ensures audio survives app restarts and can be retranscribed later.
-                let persisted_file_path = if let Some(ref out) = output_path {
+                // The DB pipeline persists audio before deferral so it can be
+                // retranscribed later. The raw pipeline only appends transcripts to the ledger.
+                let persisted_file_path = if let (Some(db), Some(out)) = (&db, &output_path) {
                     let queued_sample_count = audio.data.len();
                     let queued_duration_seconds =
                         queued_sample_count as f64 / audio.sample_rate as f64;
@@ -1718,7 +1763,7 @@ impl AudioManager {
                 // audio through the background STT path. The durable audio
                 // chunk was already written above; background transcription
                 // resumes when the live session ends.
-                if meeting_audio_tap.background_suppressed() {
+                if db.is_some() && meeting_audio_tap.background_suppressed() {
                     had_deferred_segments = true;
                     metrics.record_segment_deferred();
                     debug!(
@@ -1731,7 +1776,7 @@ impl AudioManager {
                 // Audio is already persisted to disk + DB above.
                 // When the session ends, reconciliation will transcribe all untranscribed chunks.
                 if is_batch_mode {
-                    if let Some(ref meeting) = meeting_detector {
+                    if let (Some(db), Some(meeting)) = (db.as_deref(), meeting_detector.as_ref()) {
                         let was_in_session = meeting.is_in_audio_session();
                         meeting.check_grace_period().await;
                         let now_in_session = meeting.is_in_audio_session();
@@ -1751,7 +1796,6 @@ impl AudioManager {
                                 .is_some_and(|t| t.elapsed().as_secs() >= max_deferral_secs);
 
                         if session_just_ended {
-                            // Reconcile: session ended or deferral cap reached
                             had_deferred_segments = false;
                             deferral_started = None;
                             info!(
@@ -1759,7 +1803,7 @@ impl AudioManager {
                             );
                             let data_dir = output_path.as_deref();
                             let sweep = super::reconciliation::reconcile_untranscribed(
-                                &db,
+                                db,
                                 &engine,
                                 on_insert_session.as_ref(),
                                 audio_transcription_engine.clone(),
@@ -1767,6 +1811,7 @@ impl AudioManager {
                                 data_dir,
                                 batch_max_duration_secs,
                                 Some(metrics.clone()),
+                                pii_removal_scope,
                             )
                             .await;
                             let count = sweep.processed_chunks;
@@ -1789,71 +1834,32 @@ impl AudioManager {
                             had_deferred_segments = true;
                             metrics.record_segment_deferred();
                             debug!("batch mode: in audio session, deferring transcription");
-                        } else {
-                            // Not in an audio session — transcribe immediately like realtime
-                            if let Err(e) = process_audio_input(
-                                audio.clone(),
-                                vad_engine.clone(),
-                                segmentation_model_path.clone(),
-                                embedding_manager.clone(),
-                                embedding_extractor.clone(),
-                                &output_path.clone().unwrap(),
-                                &transcription_sender.clone(),
-                                &mut session,
-                                metrics.clone(),
-                                persisted_file_path.clone(),
-                                filter_music,
-                                &db,
-                            )
-                            .await
-                            {
-                                metrics.record_process_error();
-                                log_audio_process_error(&e);
-                            }
                         }
-                    } else {
-                        // No meeting detector available — transcribe immediately
-                        if let Err(e) = process_audio_input(
-                            audio.clone(),
-                            vad_engine.clone(),
-                            segmentation_model_path.clone(),
-                            embedding_manager.clone(),
-                            embedding_extractor.clone(),
-                            &output_path.clone().unwrap(),
-                            &transcription_sender.clone(),
-                            &mut session,
-                            metrics.clone(),
-                            persisted_file_path.clone(),
-                            filter_music,
-                            &db,
-                        )
-                        .await
-                        {
-                            metrics.record_process_error();
-                            log_audio_process_error(&e);
+                        if session_just_ended || now_in_session {
+                            continue;
                         }
                     }
-                } else {
-                    // Realtime mode: transcribe immediately
-                    if let Err(e) = process_audio_input(
-                        audio.clone(),
-                        vad_engine.clone(),
-                        segmentation_model_path.clone(),
-                        embedding_manager.clone(),
-                        embedding_extractor.clone(),
-                        &output_path.clone().unwrap(),
-                        &transcription_sender.clone(),
-                        &mut session,
-                        metrics.clone(),
-                        persisted_file_path.clone(),
-                        filter_music,
-                        &db,
-                    )
-                    .await
-                    {
-                        metrics.record_process_error();
-                        log_audio_process_error(&e);
-                    }
+                }
+
+                // No DB means no deferred recovery; use the same live STT session.
+                if let Err(e) = process_audio_input_with_optional_db(
+                    audio,
+                    vad_engine.clone(),
+                    segmentation_model_path.clone(),
+                    embedding_manager.clone(),
+                    embedding_extractor.clone(),
+                    output_path.as_ref().expect("validated audio output path"),
+                    &transcription_sender,
+                    &mut session,
+                    metrics.clone(),
+                    persisted_file_path,
+                    filter_music,
+                    db.as_deref(),
+                )
+                .await
+                {
+                    metrics.record_process_error();
+                    log_audio_process_error(&e);
                 }
             }
         }))
@@ -1868,7 +1874,7 @@ impl AudioManager {
             TranscriptionMode::Realtime => "live",
             TranscriptionMode::Batch => "background",
         };
-        let use_pii_removal = options.use_pii_removal;
+        let pii_removal_scope = options.effective_pii_removal_scope();
         // `AudioManagerBuilder::validate` rejects a missing output path, so this
         // is a resolve, not a real branch. Doing it here rather than deeper down
         // means a dropped chunk+transcription insert always has somewhere to
@@ -1883,12 +1889,12 @@ impl AudioManager {
         drop(options); // Release lock before spawning
         let metrics = self.metrics.clone();
         let on_insert = self.on_transcription_insert.clone();
-        Ok(tokio::spawn(handle_new_transcript(
+        Ok(tokio::spawn(handle_new_transcript_with_optional_db(
             db,
             transcription_receiver,
             transcription_engine,
             diarization_mode,
-            use_pii_removal,
+            pii_removal_scope,
             metrics,
             on_insert,
             output_path,
@@ -2000,26 +2006,37 @@ impl AudioManager {
     /// this does NOT remove devices from `enabled_devices` since DRM pause
     /// is temporary.
     pub async fn stop_output_devices(&self) -> Result<()> {
-        use crate::core::device::DeviceType;
+        use crate::core::device::{parse_audio_device, DeviceType};
 
-        let output_devices: Vec<AudioDevice> = self
+        let running_outputs: Vec<AudioDevice> = self
             .current_devices()
             .into_iter()
             .filter(|d| d.device_type == DeviceType::Output)
             .collect();
+        let mut gated_outputs = running_outputs.clone();
+        for enabled_name in self.enabled_devices().await {
+            if let Ok(device) = parse_audio_device(&enabled_name) {
+                if device.device_type == DeviceType::Output && !gated_outputs.contains(&device) {
+                    gated_outputs.push(device);
+                }
+            }
+        }
 
-        if output_devices.is_empty() {
+        if gated_outputs.is_empty() {
             return Ok(());
         }
 
         info!(
-            "DRM: stopping {} output (SCK) audio device(s)",
-            output_devices.len()
+            "DRM: stopping {} running output (SCK) audio device(s) ({} gated)",
+            running_outputs.len(),
+            gated_outputs.len()
         );
 
-        // Publish the gate before teardown so recovery cannot reopen an output.
-        *self.drm_stopped_devices.write().await = output_devices.clone();
-        for device in &output_devices {
+        // Publish the gate before teardown (including configured-but-idle
+        // outputs in meetings-only mode) so recovery or a meeting start during
+        // DRM pause cannot open an SCK output until DRM clears.
+        *self.drm_stopped_devices.write().await = gated_outputs;
+        for device in &running_outputs {
             if let Err(e) = self.stop_device_recording(device).await {
                 warn!("DRM: failed to stop audio device {}: {:?}", device, e);
             }
@@ -2314,8 +2331,10 @@ impl AudioManager {
             }
         }
 
-        let segmentation_changed = self.segmentation_manager.refresh_models().await;
-        changed = changed || segmentation_changed;
+        if self.db.is_some() {
+            let segmentation_changed = self.segmentation_manager.refresh_models().await;
+            changed = changed || segmentation_changed;
+        }
 
         changed
     }
@@ -2372,8 +2391,9 @@ impl AudioManager {
     /// Backfill missing speaker IDs for recently transcribed chunks if
     /// segmentation models have become available.
     pub async fn reconcile_missing_speakers(&self, lookback_hours: i64, limit: i64) -> usize {
+        let Some(db) = &self.db else { return 0 };
         super::reconciliation::backfill_missing_speakers(
-            &self.db,
+            db,
             self.segmentation_manager.clone(),
             lookback_hours,
             limit,
@@ -2566,7 +2586,8 @@ async fn seed_speakers_from_db(db: &Arc<DatabaseManager>, seg_mgr: &Arc<Segmenta
         Ok(speakers) if !speakers.is_empty() => {
             for (_db_id, name, centroid) in &speakers {
                 let emb = ndarray::Array1::from_vec(centroid.clone());
-                seg_mgr.seed_speaker(emb);
+                let clean_name = (!name.trim().is_empty()).then(|| name.trim().to_string());
+                seg_mgr.seed_named_speaker(emb, clean_name);
                 debug!("seeded speaker '{}' into embedding manager", name);
             }
             info!(
@@ -3168,6 +3189,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ledger_only_meeting_audio_runs_live_stt_without_derived_writes() {
+        let _ledger = crate::transcription::RAW_TRANSCRIPT_LEDGER_TEST_LOCK
+            .lock()
+            .await;
+        use crate::transcription::deepgram::DeepgramTranscriptionConfig;
+        use screenpipe_core::raw_capture_ledger;
+        use vad_rs::VadStatus;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        struct SpeechVad;
+        impl VadEngine for SpeechVad {
+            fn is_voice_segment(&mut self, _: &[f32]) -> Result<bool> {
+                Ok(true)
+            }
+            fn audio_type(&mut self, _: &[f32]) -> Result<VadStatus> {
+                Ok(VadStatus::Speech)
+            }
+            fn set_speech_threshold(&mut self, _: Option<f32>) {}
+        }
+
+        struct DisableLedgerOnDrop;
+        impl Drop for DisableLedgerOnDrop {
+            fn drop(&mut self) {
+                raw_capture_ledger::disable();
+            }
+        }
+
+        let ledger = tempfile::tempdir().unwrap();
+        let media = tempfile::tempdir().unwrap();
+        raw_capture_ledger::configure(
+            ledger.path().into(),
+            "test-workspace".into(),
+            "test-device".into(),
+        )
+        .unwrap();
+        let _disable_ledger = DisableLedgerOnDrop;
+        let text = "live ledger-only transcription for me@example.com";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": {"channels": [{"alternatives": [{"transcript": text}]}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let detector = Arc::new(MeetingDetector::new());
+        let mut manager = AudioManager::new_with_optional_db(
+            AudioManagerOptions {
+                is_disabled: true, // Exercise central handlers without opening physical devices.
+                audio_capture_mode: AudioCaptureMode::MeetingsOnly,
+                transcription_mode: TranscriptionMode::Batch,
+                transcription_engine: Arc::new(AudioTranscriptionEngine::Deepgram),
+                deepgram_config: Some(DeepgramTranscriptionConfig {
+                    endpoint: format!("{}/v1/listen", server.uri()),
+                    auth_token: "test".into(),
+                    auth_header_prefix: "Bearer",
+                }),
+                output_path: Some(media.path().into()),
+                meeting_detector: Some(detector.clone()),
+                use_pii_removal: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        manager.vad_engine = Arc::new(Mutex::new(Box::new(SpeechVad)));
+        manager.set_on_transcription_insert(Arc::new(|_| panic!("unexpected derived insert")));
+        let recordings = manager.start_audio_receiver_handler().await.unwrap();
+        let transcripts = manager
+            .start_transcription_receiver_handler()
+            .await
+            .unwrap();
+        let capture = AudioInput {
+            data: Arc::new((0..16000).map(|n| (n as f32 * 0.1).sin() * 0.1).collect()),
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            device: Arc::new(AudioDevice::new(
+                "ledger test mic".into(),
+                DeviceType::Input,
+            )),
+            capture_timestamp: 1_700_000_000,
+        };
+
+        manager
+            .recording_sender
+            .send_async(capture.clone())
+            .await
+            .unwrap();
+        // The first chunk must be processed outside a meeting and dropped.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.metrics.snapshot().chunks_received == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        detector.set_v2_in_meeting(true);
+        manager.recording_sender.send_async(capture).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let spooled = raw_capture_ledger::pending().unwrap().iter().any(|item| {
+                    let bytes = raw_capture_ledger::read(item).unwrap();
+                    let mut lines = bytes.split(|byte| *byte == b'\n');
+                    let header: serde_json::Value =
+                        serde_json::from_slice(lines.next().unwrap()).unwrap();
+                    let entry: serde_json::Value =
+                        serde_json::from_slice(lines.next().unwrap()).unwrap();
+                    header["context"]["device_name"] == "ledger test mic"
+                        && entry["kind"] == "screenpipe.transcript"
+                        && entry["payload"] == text
+                });
+                if spooled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live STT must append the transcript even in batch mode and without an uploader");
+        assert!(std::fs::read_dir(media.path()).unwrap().next().is_none());
+        assert_eq!(manager.metrics.snapshot().db_inserted, 0);
+        assert_eq!(manager.metrics.snapshot().segments_deferred, 0);
+        recordings.abort();
+        transcripts.abort();
+    }
+
+    #[tokio::test]
     async fn pending_cloud_audio_recovers_in_both_modes_after_failure_and_restart() {
         let _reconciliation = super::super::reconciliation::RECONCILIATION_TEST_LOCK
             .lock()
@@ -3228,7 +3380,7 @@ mod tests {
 
             // Foreground meetings keep priority even in realtime mode.
             detector.set_v2_in_meeting(true);
-            let worker = manager.start_reconciliation_handler().await;
+            let worker = manager.start_reconciliation_handler(db.clone()).await;
             let cancellation = worker.abort_handle();
             *manager.reconciliation_handle.write().await = Some(worker);
             manager.reconciliation_wakeup.notify_one();
@@ -3276,7 +3428,7 @@ mod tests {
                 })).set_delay(Duration::from_secs(1)))
                 .mount(&server).await;
             // Restart the worker against the same durable pending records.
-            let worker = manager.start_reconciliation_handler().await;
+            let worker = manager.start_reconciliation_handler(db.clone()).await;
             let cancellation = worker.abort_handle();
             *manager.reconciliation_handle.write().await = Some(worker);
             manager.reconciliation_wakeup.notify_one();
@@ -3289,10 +3441,23 @@ mod tests {
             .unwrap();
             let capture_started = std::time::Instant::now();
             write_audio_to_file(&samples, 16000, &fresh, false).unwrap();
-            let fresh_id = db
-                .insert_audio_chunk(fresh.to_str().unwrap(), Some(chrono::Utc::now()))
-                .await
-                .unwrap();
+            let mut fresh_id = None;
+            for attempt in 0..20 {
+                match db
+                    .insert_audio_chunk(fresh.to_str().unwrap(), Some(chrono::Utc::now()))
+                    .await
+                {
+                    Ok(id) => {
+                        fresh_id = Some(id);
+                        break;
+                    }
+                    Err(e) if attempt < 19 => {
+                        tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                    }
+                    Err(e) => panic!("failed to insert fresh chunk: {e}"),
+                }
+            }
+            let fresh_id = fresh_id.unwrap();
             assert!(db.audio_chunk_exists(fresh_id).await.unwrap());
             assert_eq!(manager.metrics.snapshot().segments_batch_processed, 0);
             eprintln!(
@@ -4074,5 +4239,187 @@ mod tests {
             !is_drm_blocked,
             "after DRM clears, device should not be blocked"
         );
+    }
+
+    #[tokio::test]
+    async fn drm_stop_output_devices_gates_idle_meetings_only_outputs_until_cleared() {
+        let media = tempfile::tempdir().unwrap();
+        let detector = Arc::new(MeetingDetector::new());
+        let mut enabled_devices = HashSet::new();
+        enabled_devices.insert("Built-in Mic (input)".to_string());
+        enabled_devices.insert("System Audio (output)".to_string());
+
+        let manager = AudioManager::new_with_optional_db(
+            AudioManagerOptions {
+                is_disabled: true,
+                audio_capture_mode: AudioCaptureMode::MeetingsOnly,
+                enabled_devices,
+                output_path: Some(media.path().into()),
+                meeting_detector: Some(detector),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(manager.current_devices().is_empty());
+        manager.stop_output_devices().await.unwrap();
+        {
+            let stopped = manager.drm_stopped_devices.read().await;
+            assert_eq!(stopped.len(), 1);
+            assert_eq!(stopped[0].name, "System Audio");
+            assert_eq!(stopped[0].device_type, DeviceType::Output);
+        }
+
+        manager.start_output_devices().await.unwrap();
+        assert!(manager.drm_stopped_devices.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_meeting_audio_commits_unredacted_raw_ledger_and_redacts_sqlite_only() {
+        let _ledger = crate::transcription::RAW_TRANSCRIPT_LEDGER_TEST_LOCK
+            .lock()
+            .await;
+        use crate::transcription::deepgram::DeepgramTranscriptionConfig;
+        use screenpipe_core::raw_capture_ledger;
+        use vad_rs::VadStatus;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        struct SpeechVad;
+        impl VadEngine for SpeechVad {
+            fn is_voice_segment(&mut self, _: &[f32]) -> Result<bool> {
+                Ok(true)
+            }
+            fn audio_type(&mut self, _: &[f32]) -> Result<VadStatus> {
+                Ok(VadStatus::Speech)
+            }
+            fn set_speech_threshold(&mut self, _: Option<f32>) {}
+        }
+
+        struct DisableLedgerOnDrop;
+        impl Drop for DisableLedgerOnDrop {
+            fn drop(&mut self) {
+                raw_capture_ledger::disable();
+            }
+        }
+
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let media = tempfile::tempdir().unwrap();
+        raw_capture_ledger::configure(
+            ledger_dir.path().into(),
+            "shadow-workspace".into(),
+            "shadow-device".into(),
+        )
+        .unwrap();
+        let _disable_ledger = DisableLedgerOnDrop;
+
+        let db = Arc::new(
+            DatabaseManager::new(
+                media.path().join("db.sqlite").to_str().unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let raw_text = "Reach jane@example.com with password: sample-password";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": {
+                    "channels": [{
+                        "alternatives": [{
+                            "transcript": raw_text,
+                            "words": [
+                                {"word": "reach", "punctuated_word": "Reach", "start": 0.0, "end": 0.2, "speaker": 0, "confidence": 0.99},
+                                {"word": "jane@example.com", "punctuated_word": "jane@example.com", "start": 0.2, "end": 0.5, "speaker": 0, "confidence": 0.99},
+                                {"word": "with", "punctuated_word": "with", "start": 0.5, "end": 0.6, "speaker": 0, "confidence": 0.99},
+                                {"word": "password", "punctuated_word": "password:", "start": 0.6, "end": 0.8, "speaker": 0, "confidence": 0.99},
+                                {"word": "sample-password", "punctuated_word": "sample-password", "start": 0.8, "end": 1.0, "speaker": 0, "confidence": 0.99}
+                            ]
+                        }]
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let detector = Arc::new(MeetingDetector::new());
+        let mut manager = AudioManager::new_with_optional_db(
+            AudioManagerOptions {
+                is_disabled: true,
+                audio_capture_mode: AudioCaptureMode::MeetingsOnly,
+                transcription_mode: TranscriptionMode::Realtime,
+                transcription_engine: Arc::new(AudioTranscriptionEngine::Deepgram),
+                deepgram_config: Some(DeepgramTranscriptionConfig {
+                    endpoint: format!("{}/v1/listen", server.uri()),
+                    auth_token: "test".into(),
+                    auth_header_prefix: "Bearer",
+                }),
+                output_path: Some(media.path().into()),
+                meeting_detector: Some(detector.clone()),
+                use_pii_removal: true,
+                ..Default::default()
+            },
+            Some(db.clone()),
+        )
+        .await
+        .unwrap();
+        manager.vad_engine = Arc::new(Mutex::new(Box::new(SpeechVad)));
+        let recordings = manager.start_audio_receiver_handler().await.unwrap();
+        let transcripts = manager
+            .start_transcription_receiver_handler()
+            .await
+            .unwrap();
+        let capture = AudioInput {
+            data: Arc::new((0..16000).map(|n| (n as f32 * 0.1).sin() * 0.1).collect()),
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            device: Arc::new(AudioDevice::new(
+                "shadow test mic".into(),
+                DeviceType::Input,
+            )),
+            capture_timestamp: 1_700_000_123,
+        };
+
+        detector.set_v2_in_meeting(true);
+        manager.recording_sender.send_async(capture).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if manager.metrics.snapshot().db_inserted > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SQLite branch must finish inserting redacted transcript");
+
+        let items = raw_capture_ledger::pending().unwrap();
+        assert_eq!(items.len(), 1);
+        let plain = String::from_utf8(raw_capture_ledger::read(&items[0]).unwrap()).unwrap();
+        let mut lines = plain.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["context"]["device_name"], "shadow test mic");
+        assert_eq!(header["context"]["diarization_provider"], "deepgram");
+        assert_eq!(entry["speaker"], "SPEAKER_00");
+        assert_eq!(entry["payload"], raw_text);
+
+        let rows = db
+            .query_raw_sql("SELECT transcription FROM audio_transcriptions")
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(
+            rows[0]["transcription"],
+            "Reach [EMAIL] with password: [PASSWORD]"
+        );
+
+        recordings.abort();
+        transcripts.abort();
+        db.close().await;
     }
 }

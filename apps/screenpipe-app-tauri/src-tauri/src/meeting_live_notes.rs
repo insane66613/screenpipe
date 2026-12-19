@@ -161,6 +161,13 @@ impl MeetingStartedEvent {
     }
 }
 
+fn join_reminder_dismiss_ms(seconds_until_start: i64) -> u64 {
+    // The preceding meeting can run right up to this one. Keep the join
+    // action available for 30 seconds after the scheduled handoff.
+    const HANDOFF_GRACE_MS: u64 = 30_000;
+    (seconds_until_start.max(0) as u64) * 1_000 + HANDOFF_GRACE_MS
+}
+
 pub fn start(app: AppHandle) {
     forward_screenpipe_event(
         app.clone(),
@@ -258,14 +265,43 @@ pub fn start(app: AppHandle) {
 
             let mut actions = Vec::new();
             if let Some(url) = data.meeting_url.as_ref().filter(|u| !u.trim().is_empty()) {
-                actions.push(json!({
+                let mut join = json!({
                     "id": "join-meeting",
                     "action": "join-meeting",
                     "label": crate::localization::ui_text("join and take notes"),
                     "type": "meeting_join",
                     "url": url,
                     "primary": true,
-                }));
+                });
+                if !data.overlaps.is_empty() {
+                    let rows: Vec<_> = data.overlaps.iter().enumerate().map(|(index, event)| {
+                        let details = [&event.start_display, &event.detail]
+                            .into_iter().filter(|part| !part.is_empty()).map(String::as_str)
+                            .collect::<Vec<_>>().join(" · ");
+                        let action = if let Some(url) = &event.meeting_url {
+                            Some(json!({
+                                "id": format!("join-overlap-{index}"),
+                                "label": crate::localization::ui_text("Join"),
+                                "type": "meeting_join",
+                                "url": url,
+                            }))
+                        } else {
+                            event.calendar_event_url.as_ref().map(|url| json!({
+                                "id": format!("view-overlap-{index}"),
+                                "label": crate::localization::ui_text("View event"),
+                                "type": "link",
+                                "url": url,
+                            }))
+                        };
+                        json!({
+                            "title": if event.title.trim().is_empty() { crate::localization::ui_text("meeting") } else { event.title.clone() },
+                            "detail": details,
+                            "action": action,
+                        })
+                    }).collect();
+                    join["overlappingMeetings"] = json!(rows);
+                }
+                actions.push(join);
             }
             // Prewarm fires before the meeting row exists; the HD action
             // uses a timer-bound fallback so it's still safe to click. No
@@ -280,7 +316,29 @@ pub fn start(app: AppHandle) {
                 let minutes = (data.seconds_until_start + 59) / 60;
                 crate::localization::ui_format("meeting starting in {minutes} min", &[("minutes", minutes.to_string())])
             };
-            if let Err(cause) = client::send_typed_with_actions_and_priority_confirmed(&header, crate::localization::ui_format("screenpipe is ready to transcribe: {value1}", &[("value1", (title).to_string())]), "meeting", Some(30_000), actions, NotificationPriority::High).await {
+            let (notification_title, body) = if data.overlaps.is_empty() {
+                (header, crate::localization::ui_format(
+                    "screenpipe is ready to transcribe: {value1}",
+                    &[("value1", title)],
+                ))
+            } else {
+                let status = if data.invited {
+                    crate::localization::ui_text("You’re invited")
+                } else {
+                    crate::localization::ui_text("Invite status unknown")
+                };
+                (title, format!("{header} · {status}"))
+            };
+            if let Err(cause) = client::send_typed_with_actions_and_priority_confirmed(
+                &notification_title,
+                body,
+                "meeting",
+                Some(join_reminder_dismiss_ms(data.seconds_until_start)),
+                actions,
+                NotificationPriority::High,
+            )
+            .await
+            {
                 reminders::report_failure("notification_delivery", &cause);
                 prewarm_suppressed.write().await.remove(&prewarm_key(&data.title, &data.start));
             }
@@ -329,9 +387,9 @@ pub fn start(app: AppHandle) {
             let needs_title = calendar_match
                 .as_ref()
                 .is_none_or(|m| m.title.as_deref().is_none_or(|t| t.trim().is_empty()));
-            if !cache_ready && needs_title {
+            if !cache_ready && needs_title && !crate::enterprise_policy::is_app_ui_hidden() {
                 let fresh_events = fetch_fresh_calendar_events(&app).await;
-                if !fresh_events.is_empty() {
+                if !fresh_events.is_empty() && !crate::enterprise_policy::is_app_ui_hidden() {
                     calendar_match = find_calendar_match(&fresh_events, &event.data);
                     let mut events = calendar_events.write().await;
                     *events = fresh_events;
@@ -699,6 +757,15 @@ fn extract_meeting_url(text: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_reminder_stays_visible_at_the_back_to_back_handoff() {
+        let seconds_until_start = 30;
+        assert_eq!(join_reminder_dismiss_ms(seconds_until_start), 60_000);
+        assert_eq!(join_reminder_dismiss_ms(1), 31_000);
+        assert_eq!(join_reminder_dismiss_ms(0), 30_000);
+        assert_eq!(join_reminder_dismiss_ms(300), 330_000);
+    }
 
     #[test]
     fn room_change_prompt_actions_are_bound_to_the_offer() {

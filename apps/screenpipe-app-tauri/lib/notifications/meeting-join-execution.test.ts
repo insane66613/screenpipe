@@ -7,7 +7,7 @@ vi.mock("@/lib/api", () => ({ localFetch: mocks.fetch, isLocalApiUrl: () => true
 vi.mock("@tauri-apps/plugin-shell", () => ({ open: mocks.open }));
 import { executeNotificationAction } from "./actions";
 
-const action = { type: "meeting_join" as const, url: "https://meet.google.com/example", screen_detail: { boundTo: "prewarm_pending" } };
+const action = { type: "meeting_join" as const, url: "https://meet.google.com/abc-defg-hij?authuser=work%40example.test", screen_detail: { boundTo: "prewarm_pending" } };
 afterEach(() => { vi.clearAllMocks(); vi.useRealTimers(); });
 describe("cross-platform combined join", () => {
   it("starts authenticated local capture before opening the call", async () => {
@@ -43,6 +43,15 @@ describe("cross-platform combined join", () => {
     expect(mocks.open).toHaveBeenCalledWith(action.url);
     expect(mocks.fetch.mock.calls[0][1].signal.aborted).toBe(true);
     expect(onScreenDetailError).toHaveBeenCalledTimes(1);
+  });
+  it("reports an opened call only after the opener succeeds", async () => {
+    const onMeetingOpened = vi.fn();
+    mocks.open.mockRejectedValueOnce(new Error("could not open"));
+    await expect(executeNotificationAction({ type: "meeting_join", url: action.url }, { onMeetingOpened })).rejects.toThrow("could not open");
+    expect(onMeetingOpened).not.toHaveBeenCalled();
+    await executeNotificationAction({ type: "meeting_join", url: action.url }, { onMeetingOpened });
+    expect(onMeetingOpened).toHaveBeenCalledTimes(1);
+    expect(mocks.open.mock.invocationCallOrder[1]).toBeLessThan(onMeetingOpened.mock.invocationCallOrder[0]);
   });
   it("normal joining does not request capture", async () => {
     await executeNotificationAction({ type: "meeting_join", url: action.url });

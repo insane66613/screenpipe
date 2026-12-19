@@ -163,7 +163,7 @@ fn prefetch_tray_menu_data(app: &AppHandle) -> TrayMenuData {
 }
 
 /// Map an internal plan id to the public pricing-page display name.
-/// The pricing page renames the tiers: standard→"Basic", pro→"Business",
+/// The pricing page renames the tiers: standard→"Personal", pro→"Business",
 /// enterprise→"Enterprise". Keep in sync with `planDisplayName` in
 /// lib/app-entitlement.ts.
 ///
@@ -173,9 +173,9 @@ fn prefetch_tray_menu_data(app: &AppHandle) -> TrayMenuData {
 /// Business-equivalent features here — is shown as "Business" rather than
 /// "Enterprise". Only the enterprise build surfaces the real org label.
 fn plan_display_name(plan: Option<&str>) -> &'static str {
-    let enterprise_build = cfg!(feature = "enterprise-build");
+    let enterprise_build = crate::app_mode::is_enterprise_package();
     match plan.unwrap_or("none").to_ascii_lowercase().as_str() {
-        "standard" | "basic" => "Basic",
+        "standard" | "basic" => "Personal",
         "pro" | "business" => "Business",
         // Business Max/Ultra were added to the web and TS plan maps but never
         // here, so they fell through to `_ => "Free"`: a paying $100/mo Max or
@@ -347,6 +347,7 @@ fn send_notify(title: impl Into<String>, body: impl Into<String>) {
 enum TrayRecordingAction {
     Start,
     Stop,
+    TimedPause,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -394,21 +395,21 @@ impl TrayRecordingAction {
     fn optimistic_status(self) -> RecordingStatus {
         match self {
             Self::Start => RecordingStatus::Starting,
-            Self::Stop => RecordingStatus::Paused,
+            Self::Stop | Self::TimedPause => RecordingStatus::Paused,
         }
     }
 
     fn event_payload(self) -> &'static str {
         match self {
             Self::Start => "started",
-            Self::Stop => "paused",
+            Self::Stop | Self::TimedPause => "paused",
         }
     }
 
     fn failure_copy(self) -> (String, &'static str) {
         match self {
             Self::Start => (crate::localization::ui_text("recording could not resume"), crate::localization::source_text("screenpipe could not resume capture: {error}")),
-            Self::Stop => (crate::localization::ui_text("recording could not pause"), crate::localization::source_text("screenpipe could not pause capture: {error}")),
+            Self::Stop | Self::TimedPause => (crate::localization::ui_text("recording could not pause"), crate::localization::source_text("screenpipe could not pause capture: {error}")),
         }
     }
 }
@@ -449,6 +450,9 @@ async fn run_tray_recording_action(
             }
         }
         TrayRecordingAction::Stop => crate::recording::stop_capture(state, app.clone()).await?,
+        TrayRecordingAction::TimedPause => {
+            crate::recording::stop_capture_with_reason(state, app.clone(), "manual_pause").await?;
+        }
     }
 
     // This event is UI-only. The native action above is authoritative so tray
@@ -977,9 +981,19 @@ fn hd_menu_state(hd: &HighFpsCacheEntry) -> HdMenuState {
 
 fn hd_stop_menu_label(hd: &HighFpsCacheEntry) -> String {
     let fps = (hd.interval_ms > 0).then(|| 1000 / hd.interval_ms);
+    if hd.session_kind == "meeting" {
+        // This deadline caps HD if call-end detection fails. It is not a call ETA.
+        return match fps {
+            Some(fps) => ui_format(
+                "Stop HD recording (~{fps} fps, until call ends)",
+                &[("fps", fps.to_string())],
+            ),
+            None => ui_text("Stop HD recording (until call ends)"),
+        };
+    }
+
     let remaining = format_remaining_secs(hd.remaining_secs);
     let why = match hd.session_kind.as_str() {
-        "meeting" => ui_text("until call ends"),
         "prewarm_pending" => ui_text("awaiting call"),
         _ => ui_text("left"),
     };
@@ -1528,7 +1542,7 @@ fn create_dynamic_menu(
             .item(
                 &MenuItemBuilder::with_id(
                     "version",
-                    if cfg!(feature = "enterprise-build") {
+                    if crate::app_mode::is_enterprise_package() {
                         format!("version {} (Enterprise)", app.package_info().version)
                     } else {
                         format!("version {}", app.package_info().version)
@@ -1557,6 +1571,12 @@ fn create_dynamic_menu(
     let show_shortcut = &data.show_shortcut;
     let search_shortcut = &data.search_shortcut;
     let chat_shortcut = &data.chat_shortcut;
+
+    if crate::enterprise_policy::is_simplified_ui() {
+        menu_builder = menu_builder.item(
+            &MenuItemBuilder::with_id("star_session", ui_text("Star / end work session")).build(app)?
+        ).item(&PredefinedMenuItem::separator(app)?);
+    }
 
     // --- Open screenpipe ---
     if !data.app_ui_hidden {
@@ -1599,17 +1619,6 @@ fn create_dynamic_menu(
         info.audio_capture_status,
     );
     menu_builder = menu_builder.item(&PredefinedMenuItem::separator(app)?);
-
-    if !all_capture_disabled
-        && (effective_status == RecordingStatus::Recording
-            || effective_status == RecordingStatus::Starting)
-    {
-        menu_builder = menu_builder.item(
-            &MenuItemBuilder::with_id("privacy_info", ui_text("Your data stays local"))
-                .enabled(false)
-                .build(app)?,
-        );
-    }
 
     menu_builder = menu_builder.item(
         &MenuItemBuilder::with_id("recording_status", status_text)
@@ -1728,7 +1737,7 @@ fn create_dynamic_menu(
 
     // --- Version (below update item) ---
     let is_beta = app.config().identifier.contains("beta");
-    let is_enterprise = cfg!(feature = "enterprise-build");
+    let is_enterprise = crate::app_mode::is_enterprise_package();
     let version_text = match (is_beta, is_enterprise) {
         (_, true) => format!("screenpipe v{} (Enterprise)", app.package_info().version),
         (true, false) => format!("screenpipe v{} (Beta)", app.package_info().version),
@@ -2069,6 +2078,11 @@ fn handle_menu_event(app_handle: &AppHandle, event: tauri::menu::MenuEvent) {
     track_tray_menu_item_clicked(app_handle, event.id().as_ref());
 
     match event.id().as_ref() {
+        "star_session" => {
+            if crate::enterprise_policy::is_simplified_ui() {
+                let _ = crate::commands::starred_sessions::toggle(app_handle);
+            }
+        }
         "show" => {
             let app = app_handle.clone();
             let _ = app_handle.run_on_main_thread(move || {
@@ -2111,7 +2125,7 @@ fn handle_menu_event(app_handle: &AppHandle, event: tauri::menu::MenuEvent) {
             // Cancel any in-flight pause timer before scheduling a new one.
             cancel_pause_timer();
             // Pause now through the same native path as the manual toggle.
-            dispatch_tray_recording_action(app_handle.clone(), TrayRecordingAction::Stop, None);
+            dispatch_tray_recording_action(app_handle.clone(), TrayRecordingAction::TimedPause, None);
             // Schedule auto-resume — also fires a notification so the user knows
             // recording is back on without having to open the menu.
             let app_for_resume = app_handle.clone();
@@ -2931,24 +2945,46 @@ mod tests {
     }
 
     #[test]
-    fn hd_countdown_label_still_tracks_remaining_time() {
+    fn hd_meeting_label_omits_the_safety_countdown() {
         let mut hd = HighFpsCacheEntry {
             active: true,
-            interval_ms: 33,
+            interval_ms: 100,
             session_kind: "meeting".to_string(),
-            remaining_secs: 90 * 60,
+            remaining_secs: 3 * 3600 + 19 * 60,
         };
-        let initial = hd_stop_menu_label(&hd);
-        hd.remaining_secs = 45 * 60;
+        let label = hd_stop_menu_label(&hd);
+        assert_eq!(label, "Stop HD recording (~10 fps, until call ends)");
 
-        assert_ne!(hd_stop_menu_label(&hd), initial);
+        hd.remaining_secs = 60;
+        assert_eq!(hd_stop_menu_label(&hd), label);
+
+        hd.interval_ms = 0;
         assert_eq!(
-            hd_menu_state(&hd),
-            hd_menu_state(&HighFpsCacheEntry {
-                remaining_secs: 90 * 60,
-                ..hd.clone()
-            })
+            hd_stop_menu_label(&hd),
+            "Stop HD recording (until call ends)"
         );
+    }
+
+    #[test]
+    fn hd_countdown_label_tracks_timed_and_prewarm_sessions() {
+        for (kind, reason) in [("timer", "left"), ("prewarm_pending", "awaiting call")] {
+            let mut hd = HighFpsCacheEntry {
+                active: true,
+                interval_ms: 100,
+                session_kind: kind.to_string(),
+                remaining_secs: 120,
+            };
+            assert_eq!(
+                hd_stop_menu_label(&hd),
+                format!("Stop HD recording (~10 fps, 2m {reason})")
+            );
+
+            hd.remaining_secs = 60;
+            assert_eq!(
+                hd_stop_menu_label(&hd),
+                format!("Stop HD recording (~10 fps, 1m {reason})")
+            );
+        }
     }
 
     /// Business Max and Ultra were absent from `plan_display_name`, so a
@@ -2956,7 +2992,8 @@ mod tests {
     /// were on "Free plan".
     #[test]
     fn plan_display_name_covers_every_paid_tier() {
-        assert_eq!(plan_display_name(Some("standard")), "Basic");
+        assert_eq!(plan_display_name(Some("standard")), "Personal");
+        assert_eq!(plan_display_name(Some("basic")), "Personal");
         assert_eq!(plan_display_name(Some("pro")), "Business");
         assert_eq!(plan_display_name(Some("pro_max")), "Business Max");
         assert_eq!(plan_display_name(Some("pro_ultra")), "Business Ultra");

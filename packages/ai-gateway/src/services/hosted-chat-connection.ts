@@ -67,7 +67,7 @@ async function verifyNoTrainingPolicy(apiKey: string, signal: AbortSignal): Prom
   }
 }
 
-function experientialPrivateFetch(baseURL: string, apiKey: string, gatewayFetch?: typeof fetch): typeof fetch {
+function experientialPrivateFetch(baseURL: string, apiKey: string, gatewayFetch?: typeof fetch, trainingAllowed = false): typeof fetch {
   return async (input, init) => {
     const request = new Request(input, init);
     if (!request.url.startsWith(baseURL.replace(/\/$/, '') + '/') || request.method !== 'POST') {
@@ -77,10 +77,20 @@ function experientialPrivateFetch(baseURL: string, apiKey: string, gatewayFetch?
     // SDK/caller parameters cannot change the server-owned provider policy.
     delete body.provider;
     if (body.previous_response_id) throw new HostedInferencePrivacyError('Resend full conversation for stateless inference', 400);
-    if (!request.url.endsWith('/v1/messages')) body.store = false;
+    if (!request.url.endsWith('/v1/messages')) {
+      if (trainingAllowed && request.url.endsWith('/chat/completions')) delete body.store;
+      else body.store = false;
+    }
     await verifyNoTrainingPolicy(apiKey, request.signal);
     const headers = new Headers(request.headers);
     headers.delete('content-length');
+    // Experiential's org capture_prompt_content switch stores prompts unless per-request storage is disabled.
+    // Enforce X-Explabs-Storage: none on every unconsented request (fail-closed against forged client headers).
+    if (trainingAllowed && request.url.endsWith('/chat/completions')) {
+      headers.delete('x-explabs-storage');
+    } else {
+      headers.set('X-Explabs-Storage', 'none');
+    }
     // Cloudflare enforces the request's spend rules on the inference path.
     // Reporting APIs and the retired premium ledger cannot veto chat.
     const response = await (gatewayFetch ?? fetch)(new Request(request, { headers, body: JSON.stringify(body), redirect: 'manual' }));
@@ -114,8 +124,14 @@ export async function resolveHostedChatConnection(
   env: Env, provider: CloudflareGatewayProvider, context: HostedChatGatewayContext, model: string,
   body?: Pick<RequestBody, 'messages'>, forceOriginalReason?: string,
 ) {
-  const metadataHeaders = { 'X-Explabs-Tags': JSON.stringify(experientialDispatchTags(context)) };
+  const dispatchTags = experientialDispatchTags(context);
+  const metadataHeaders = { 'X-Explabs-Tags': JSON.stringify(dispatchTags) };
   const hybrid = env.HOSTED_CHAT_GATEWAY === 'experiential';
+  // Only Argon has a dedicated Experiential OpenAI-compatible Chat adapter
+  // (ExperientialArgonProvider). The other Gemini 4 models (Hydrogen, Carbon)
+  // are served natively through Vertex via Cloudflare's google-vertex-ai lane;
+  // sending them through the Experiential Chat wire would hand an OpenAI baseURL
+  // to GeminiProvider, which builds Vertex generateContent URLs from baseURL.
   const nativeProvider = provider === 'openai' || provider === 'anthropic' ||
     (provider === 'google-vertex-ai' && model === GEMINI_ARGON_MODEL);
   const retainedReason = forceOriginalReason ?? (hybrid && nativeProvider ? originalGatewayReason(model, body) : null);
@@ -125,12 +141,13 @@ export async function resolveHostedChatConnection(
     if (!apiKey || !/^xpl_[0-9a-f]{40}$/.test(apiKey) || !slug || !/^custom-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
       throw Object.assign(new Error('Experiential hybrid gateway credentials or custom provider are not configured'), { status: 503, transient: false });
     }
-    const connection = await getHostedChatGatewayConnection(env, provider, context);
+    const connection = await getHostedChatGatewayConnection(env, provider, context, model);
     const url = new URL(connection.baseURL);
     if (!url.pathname.endsWith(`/${provider}`)) throw new Error('Unexpected native Cloudflare provider URL');
     url.pathname = url.pathname.slice(0, -provider.length) + slug + (provider === 'anthropic' ? '' : '/v1');
     const defaultHeaders: Record<string, string | null> = { ...connection.defaultHeaders,
       ...metadataHeaders,
+      ...(dispatchTags.training_allowed === 'true' ? {} : { 'X-Explabs-Storage': 'none' }),
       Authorization: `Bearer ${apiKey}`,
       'cf-aig-custom-cost': JSON.stringify(getBaseGatewayTokenRates(model)),
       ...(provider === 'anthropic' ? { 'x-api-key': null } : {}),
@@ -141,7 +158,7 @@ export async function resolveHostedChatConnection(
     if (!gatewayFetch && !env.CLOUDFLARE_AI_GATEWAY_TOKEN?.trim()) {
       throw Object.assign(new Error('Experiential hybrid gateway authentication is not configured'), { status: 503, transient: false });
     }
-    return { ...connection, baseURL, apiKey, defaultHeaders, fetch: experientialPrivateFetch(baseURL, apiKey, gatewayFetch),
+    return { ...connection, baseURL, apiKey, defaultHeaders, fetch: experientialPrivateFetch(baseURL, apiKey, gatewayFetch, dispatchTags.training_allowed === 'true'),
       openAICompatible: true,
       model: EXPERIENTIAL_MODEL_ALIASES[model] ?? model,
       explicitPromptCaching: false,
@@ -150,7 +167,7 @@ export async function resolveHostedChatConnection(
   }
   if (hybrid || env.HOSTED_CHAT_GATEWAY === 'cloudflare' || forceOriginalReason || env.EXPERIENTIAL_CANARY_MODE !== 'internal' || context.plan !== 'internal' ||
       (provider !== 'openai' && provider !== 'anthropic' && !(provider === 'google-vertex-ai' && model === GEMINI_ARGON_MODEL))) {
-    const connection = await getHostedChatGatewayConnection(env, provider, context);
+    const connection = await getHostedChatGatewayConnection(env, provider, context, model);
     // getUrl() supplies an address only. Authenticate native SDK requests with
     // the binding for customers too, even if a stored token has expired.
     const bindingFetch = provider === 'openai' || provider === 'anthropic' || provider === 'google-vertex-ai'
@@ -174,14 +191,16 @@ export function resolveExperientialRescueConnection(
   if (!apiKey || !/^xpl_[0-9a-f]{40}$/.test(apiKey)) {
     throw Object.assign(new Error('EXPERIENTIAL_API_KEY is not configured'), { status: 503, transient: false });
   }
-  const metadataHeaders = { 'X-Explabs-Tags': JSON.stringify(experientialDispatchTags(context ?? {})) };
+  const dispatchTags = experientialDispatchTags(context ?? {});
+  const metadataHeaders = { 'X-Explabs-Tags': JSON.stringify(dispatchTags) };
   return {
     baseURL: provider === 'anthropic' ? EXPERIENTIAL_INFERENCE_ORIGIN : `${EXPERIENTIAL_INFERENCE_ORIGIN}/v1`,
     apiKey,
     maxRetries: 0,
-    fetch: experientialPrivateFetch(provider === 'anthropic' ? EXPERIENTIAL_INFERENCE_ORIGIN : `${EXPERIENTIAL_INFERENCE_ORIGIN}/v1`, apiKey),
+    fetch: experientialPrivateFetch(provider === 'anthropic' ? EXPERIENTIAL_INFERENCE_ORIGIN : `${EXPERIENTIAL_INFERENCE_ORIGIN}/v1`, apiKey, undefined, dispatchTags.training_allowed === 'true'),
     defaultHeaders: {
       ...metadataHeaders,
+      ...(dispatchTags.training_allowed === 'true' ? {} : { 'X-Explabs-Storage': 'none' }),
       Authorization: `Bearer ${apiKey}`,
       ...(provider === 'anthropic' ? { 'x-api-key': null } : {}),
     },

@@ -72,6 +72,8 @@ impl LocalApiClient for Local {
             *self.source.lock().unwrap() = RESET.into();
         }
         Ok(vec![FrameRow {
+            monitor_name: None,
+            focused: None,
             accessibility_tree: None,
             frame_id: 1,
             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -337,11 +339,16 @@ async fn old_control_plane_cannot_accept_new_source_uploads_without_registration
     let cfg = config(&server, &dir);
     let local = Local::new();
     let mut cursor = Cursor::default();
-    assert!(
-        run_one_sync_inner(&cfg, &mut cursor, &local, &reqwest::Client::new(), false, None)
-            .await
-            .is_err()
-    );
+    assert!(run_one_sync_inner(
+        &cfg,
+        &mut cursor,
+        &local,
+        &reqwest::Client::new(),
+        false,
+        None
+    )
+    .await
+    .is_err());
     assert!(local.reads.lock().unwrap().is_empty());
     assert!(cursor.source_id.is_none());
     assert!(!cfg.cursor_path.exists());

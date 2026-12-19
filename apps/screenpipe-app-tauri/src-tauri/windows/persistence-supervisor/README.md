@@ -29,7 +29,8 @@ Administrators. The installer grants full control on its protected directories
 to SYSTEM and Administrators. Standard users receive read and execute access
 only to installed application files. The normal consumer and enterprise
 installers do not define the persistence build flag, install this service, or
-create the marker.
+create the marker; machine-wide ordinary installs use the separate dormant
+`ScreenpipeUpdater` (`OnDemand`) service in `windows/updater-service` instead.
 
 The service refreshes the Enterprise `enforcePersistence` policy every five
 minutes. An explicit `false` stops supervised relaunches while leaving the

@@ -27,10 +27,13 @@ import {
 } from "@/components/app-entitlement-gate";
 import { DeeplinkHandler } from "@/components/deeplink-handler";
 import { registerAppVersionProperty } from "@/lib/analytics/app-version-property";
-import { LiveViewOnboardingFollowUp } from "@/components/live-view-onboarding-follow-up";
 import { BackgroundPipeAllowanceNotifier } from "@/components/background-pipe-allowance-notifier";
 import { usePathname } from "next/navigation";
-import { readCachedAnalyticsId, readCachedAnalyticsEnabled } from "@/lib/analytics-id";
+import {
+  readCachedAnalyticsId,
+  readCachedAnalyticsEnabled,
+  getPostHogDesktopConfig,
+} from "@/lib/analytics-id";
 import { resolveTelemetryDisabledByEnv } from "@/lib/telemetry-env";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { queryClient } from "@/lib/query-client";
@@ -123,20 +126,21 @@ export const Providers = forwardRef<
       // Bootstrap with the stable per-install id (mirrors settings.analyticsId,
       // cached by the identify() effect in use-settings) so EVERY event — incl.
       // ones fired by overlay windows like the floating search bar before the
-      // async settings/identify effect runs — attaches to one durable person.
-      // Without it, posthog mints a fresh anonymous id per webview/session and a
-      // single install fragments into many person_ids (~6-27x WAU overcount,
-      // ~0% week-over-week retention). isIdentifiedID lets the bootstrapped id
-      // create a person profile under `person_profiles: "identified_only"`.
+      // async settings/identify effect runs — attaches to one durable anonymous
+      // distinct_id. Keep isIdentifiedID: false so PostHog treats the machine id
+      // as anonymous until Clerk sign-in; marking it identified before login
+      // caused PostHog to reject merging the desktop machine id into the
+      // already-identified Clerk web person ("Cannot merge two identified users"),
+      // breaking website download -> desktop app_started attribution.
       const cachedAnalyticsId = readCachedAnalyticsId();
-      posthog.init("phc_z7FZXE8vmXtdTQ78LMy3j1BQWW4zP6PGDUP46rgcdnb", {
-        api_host: "https://us.i.posthog.com",
-        person_profiles: "identified_only",
-        capture_pageview: false,
-        ...(cachedAnalyticsId
-          ? { bootstrap: { distinctID: cachedAnalyticsId, isIdentifiedID: true } }
-          : {}),
-      });
+      // Screenpipe displays personal recorded screen and audio context
+      // (chat titles, window names, OCR text, transcribed conversations).
+      // Disable DOM autocapture and session recording so only explicitly
+      // instrumented product events are emitted to analytics.
+      posthog.init(
+        "phc_z7FZXE8vmXtdTQ78LMy3j1BQWW4zP6PGDUP46rgcdnb",
+        getPostHogDesktopConfig(cachedAnalyticsId),
+      );
       // Webview events carried no app version at all, so no webview funnel
       // could be split by the release that changed it. See the module comment.
       void registerAppVersionProperty(posthog, getVersion);
@@ -193,7 +197,6 @@ export const Providers = forwardRef<
                             <PermissionMonitorProvider>
                               <UpdateListenerMount />
                               <DesktopRemoteControl enabled={posthogReady} />
-                              {!isOverlay && <LiveViewOnboardingFollowUp />}
                               {!isOverlay && <BackgroundPipeAllowanceNotifier />}
                               {!isOverlay && <WorkflowsRolloutSync />}
                               {children}

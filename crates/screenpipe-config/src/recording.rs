@@ -6,6 +6,29 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// Low-rate screenshot acquisition default; independent of HD's encoded fps.
+pub const DEFAULT_SCREENSHOT_FRAME_RATE: u32 = 2;
+/// Positive CMTime timescales use signed 32-bit integers.
+pub const MAX_SCREENSHOT_FRAME_RATE: u32 = i32::MAX as u32;
+
+fn default_screenshot_frame_rate() -> u32 {
+    DEFAULT_SCREENSHOT_FRAME_RATE
+}
+
+fn deserialize_screenshot_frame_rate<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let fps = u32::deserialize(deserializer)?;
+    // CMTime's timescale is a positive signed 32-bit integer. These are native
+    // representation boundaries, not a product capture-rate ceiling.
+    if fps == 0 || fps > MAX_SCREENSHOT_FRAME_RATE {
+        return Err(serde::de::Error::custom(format!(
+            "screenshotFrameRate {fps} fps is outside the native range 1..={MAX_SCREENSHOT_FRAME_RATE} fps; select a positive whole frame rate in that range"
+        )));
+    }
+    Ok(fps)
+}
+
 /// The auth-token migration scrubs a JWT-shaped legacy `userId` by persisting
 /// JSON `null`. Keep the historical empty-string sentinel when that store is
 /// read back without accepting nulls for unrelated recording settings.
@@ -210,55 +233,41 @@ pub enum UrlRule {
     Structured(DomainRule),
 }
 
-fn invalid_domain_rule() -> DomainRule {
-    DomainRule {
-        domain: String::new(),
-        include_subdomains: false,
-        excluded_subdomains: Vec::new(),
-    }
-}
-
-/// Preserve malformed structured policies as an invalid sentinel. The runtime
-/// policy compiler recognizes the empty hostname and fails capture closed;
-/// rejecting the whole settings store here could make a caller fall back to
-/// defaults and accidentally widen capture.
-fn deserialize_domain_rules_fail_closed<'de, D>(
-    deserializer: D,
-) -> Result<Vec<DomainRule>, D::Error>
+/// Deserialize structured domain rules, ignoring null or malformed entries so a
+/// bad config item never disables recording across the machine.
+fn deserialize_domain_rules<'de, D>(deserializer: D) -> Result<Vec<DomainRule>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     let Some(values) = value.as_array() else {
-        return Ok(vec![invalid_domain_rule()]);
+        return Ok(Vec::new());
     };
     Ok(values
         .iter()
-        .map(|value| {
-            serde_json::from_value::<DomainRule>(value.clone())
-                .unwrap_or_else(|_| invalid_domain_rule())
-        })
+        .filter_map(|value| serde_json::from_value::<DomainRule>(value.clone()).ok())
         .collect())
 }
 
 /// Accept both the historical string array and structured rules in the same
-/// `ignoredUrls` field. Invalid structured values become a sentinel so the
-/// runtime fails capture closed instead of silently discarding a privacy rule.
-fn deserialize_url_rules_fail_closed<'de, D>(deserializer: D) -> Result<Vec<UrlRule>, D::Error>
+/// `ignoredUrls` field, ignoring null, empty, or malformed entries.
+fn deserialize_url_rules<'de, D>(deserializer: D) -> Result<Vec<UrlRule>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     let Some(values) = value.as_array() else {
-        return Ok(vec![UrlRule::Structured(invalid_domain_rule())]);
+        return Ok(Vec::new());
     };
 
     Ok(values
         .iter()
-        .map(|value| {
-            serde_json::from_value::<UrlRule>(value.clone())
-                .unwrap_or_else(|_| UrlRule::Structured(invalid_domain_rule()))
-        })
+        .filter_map(
+            |value| match serde_json::from_value::<UrlRule>(value.clone()).ok()? {
+                UrlRule::Legacy(pattern) if pattern.trim().is_empty() => None,
+                rule => Some(rule),
+            },
+        )
         .collect())
 }
 
@@ -470,6 +479,16 @@ pub struct RecordingSettings {
     #[serde(rename = "captureMaxWidth", default)]
     pub capture_max_width: u32,
 
+    /// Background screenshot acquisition fps, independent of snapshot save
+    /// cadence and HD video fps. Activity-triggered screenshots may request a
+    /// fresh frame. Persisted across recording restarts and applied live.
+    #[serde(
+        rename = "screenshotFrameRate",
+        default = "default_screenshot_frame_rate",
+        deserialize_with = "deserialize_screenshot_frame_rate"
+    )]
+    pub screenshot_frame_rate: u32,
+
     /// Maximum width for stored snapshots. Images wider than this are downscaled
     /// (preserving aspect ratio) before JPEG encoding. 0 = no limit (store at
     /// native resolution). Default: 1920.
@@ -609,16 +628,17 @@ pub struct RecordingSettings {
     #[serde(
         rename = "ignoredUrls",
         default,
-        deserialize_with = "deserialize_url_rules_fail_closed"
+        deserialize_with = "deserialize_url_rules"
     )]
     pub ignored_urls: Vec<UrlRule>,
 
-    /// Strict browser hostname allowlist. Browser windows without a positively
-    /// detected matching URL are skipped; native apps follow app/window rules.
+    /// Browser hostname allowlist. Confirmed browser URLs on non-matching
+    /// hostnames are skipped; native apps and unconfirmed browser tabs remain
+    /// unaffected.
     #[serde(
         rename = "includedUrls",
         default,
-        deserialize_with = "deserialize_domain_rules_fail_closed"
+        deserialize_with = "deserialize_domain_rules"
     )]
     pub included_urls: Vec<DomainRule>,
 
@@ -730,18 +750,7 @@ pub struct RecordingSettings {
     ///   construction — pixels and text never leave the box. Slower,
     ///   especially on weak hardware (~1-3 s per text row, ~60-180 ms
     ///   per frame).
-    /// - `"tinfoil"`: send to the screenpipe Tinfoil enclave (H200,
-    ///   confidential compute). Much faster (~30-100 ms per row /
-    ///   frame). Data leaves the device but is end-to-end encrypted
-    ///   into an attested confidential-compute enclave that even
-    ///   Tinfoil ops can't read into. Requires network +
-    ///   `SCREENPIPE_PRIVACY_FILTER_API_KEY` (or the cloud auth key).
-    ///
-    /// Note on attestation: the proper attested-transport client
-    /// (Tinfoil's secure-client SDK) is Go/Python/JS-only at time of
-    /// writing. The Rust adapter currently uses plain HTTPS — which
-    /// gives confidentiality vs. the network but NOT vs. a malicious
-    /// Tinfoil operator. Tracked separately; structured for swap-in.
+    /// - `"tinfoil"`: legacy cloud setting. Uses an attested AWS Nitro connection.
     #[serde(rename = "piiBackend", default = "default_pii_backend")]
     pub pii_backend: String,
 
@@ -783,7 +792,7 @@ pub struct RecordingSettings {
     /// keyed hash with a random per-install key, no `token -> value`
     /// store. Applies to newly-redacted rows only — rows already redacted
     /// keep their existing tags (the worker redacts each row once).
-    /// Ignored for the Tinfoil backend (the enclave returns no spans to
+    /// Ignored for the cloud backend (the enclave returns no spans to
     /// tokenize). Off by default. See issue #4206 and `screenpipe-redact`'s
     /// `Pseudonymizer`.
     #[serde(rename = "piiRedactionPseudonyms", default)]
@@ -982,6 +991,7 @@ impl Default for RecordingSettings {
             use_all_monitors: true,
             video_quality: "balanced".to_string(),
             capture_max_width: 0,
+            screenshot_frame_rate: DEFAULT_SCREENSHOT_FRAME_RATE,
             max_snapshot_width: default_max_snapshot_width(),
             disable_snapshot_compaction: false,
             disable_meeting_detector: false,
@@ -1277,26 +1287,30 @@ mod tests {
     }
 
     #[test]
-    fn malformed_domain_rule_survives_as_fail_closed_sentinel() {
+    fn malformed_or_null_url_rules_are_ignored_without_blocking_capture() {
         let json = r#"{"includedUrls":[{"domain":"worktrace.ai","includeSubdomains":"yes"}]}"#;
         let settings = serde_json::from_str::<RecordingSettings>(json).unwrap();
-        assert_eq!(settings.included_urls, vec![invalid_domain_rule()]);
+        assert!(settings.included_urls.is_empty());
 
         let wrong_shape =
             serde_json::from_str::<RecordingSettings>(r#"{"includedUrls":"worktrace.ai"}"#)
                 .unwrap();
-        assert_eq!(wrong_shape.included_urls, vec![invalid_domain_rule()]);
+        assert!(wrong_shape.included_urls.is_empty());
+
+        let null_rules = serde_json::from_str::<RecordingSettings>(
+            r#"{"includedUrls":null,"ignoredUrls":null}"#,
+        )
+        .unwrap();
+        assert!(null_rules.included_urls.is_empty());
+        assert!(null_rules.ignored_urls.is_empty());
 
         let malformed_block = serde_json::from_str::<RecordingSettings>(
-            r#"{"ignoredUrls":["legacy.example",{"domain":12}]}"#,
+            r#"{"ignoredUrls":["legacy.example","",{"domain":12}]}"#,
         )
         .unwrap();
         assert_eq!(
             malformed_block.ignored_urls,
-            vec![
-                UrlRule::Legacy("legacy.example".to_string()),
-                UrlRule::Structured(invalid_domain_rule())
-            ]
+            vec![UrlRule::Legacy("legacy.example".to_string())]
         );
     }
 
@@ -1695,5 +1709,46 @@ mod recording_detail_tests {
             serde_json::json!({"recordingDetail": "unbounded"})
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod screenshot_frame_rate_tests {
+    use super::*;
+
+    #[test]
+    fn old_stores_use_the_sampling_default_and_hd_settings_round_trip_independently() {
+        let old: RecordingSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.screenshot_frame_rate, DEFAULT_SCREENSHOT_FRAME_RATE);
+        let configured: RecordingSettings = serde_json::from_value(serde_json::json!({
+            "screenshotFrameRate": 30, "hdRecordingIntervalMs": 100,
+        }))
+        .unwrap();
+        assert_eq!(configured.screenshot_frame_rate, 30);
+        assert_eq!(configured.hd_recording_interval_ms, 100);
+        let saved = serde_json::to_value(&configured).unwrap();
+        let restored: RecordingSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.screenshot_frame_rate, 30);
+        assert_eq!(restored.hd_recording_interval_ms, 100);
+    }
+
+    #[test]
+    fn frame_rate_respects_native_timescale_representation() {
+        for fps in [1_u32, DEFAULT_SCREENSHOT_FRAME_RATE, i32::MAX as u32] {
+            let settings: RecordingSettings =
+                serde_json::from_value(serde_json::json!({"screenshotFrameRate": fps})).unwrap();
+            assert_eq!(settings.screenshot_frame_rate, fps);
+        }
+        for fps in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(i32::MAX as u32 + 1),
+        ] {
+            assert!(serde_json::from_value::<RecordingSettings>(
+                serde_json::json!({"screenshotFrameRate": fps})
+            )
+            .is_err());
+        }
     }
 }

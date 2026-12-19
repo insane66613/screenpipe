@@ -4,23 +4,27 @@
 //! Candidate resolution: attributing audio-input processes to meeting platforms.
 
 use super::*;
+use crate::meeting_watcher::shared::ignore::contains_at_word_boundary;
 
-pub(crate) async fn resolve_tracked_candidates(
-    db: &DatabaseManager,
+pub(crate) async fn resolve_tracked_candidates_with_optional_db(
+    db: Option<&DatabaseManager>,
     profiles: &[MeetingDetectionProfile],
     ignored_terms: &[String],
     tracked: &[(ProcessKey, TrackedProcess)],
     ax_candidates: Vec<AxResolvedCandidate>,
 ) -> Vec<ResolvedMeetingCandidate> {
-    let evidence = match db_find_browser_evidence(db).await {
-        Ok(evidence) => evidence,
-        Err(e) => {
-            debug!(
-                "audio-process meeting detector: DB browser evidence query failed: {}",
-                e
-            );
-            Vec::new()
-        }
+    let evidence = match db {
+        Some(db) => match db_find_browser_evidence(db).await {
+            Ok(evidence) => evidence,
+            Err(e) => {
+                debug!(
+                    "audio-process meeting detector: DB browser evidence query failed: {}",
+                    e
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
     };
 
     tracked
@@ -558,6 +562,22 @@ pub(crate) fn known_native_bundle_platform(field_lower: &str) -> Option<&'static
 }
 
 pub(crate) fn browser_app_name(process: &AudioInputProcess) -> Option<String> {
+    // Dia shares The Browser Company's Chromium framework with Arc, so its
+    // audio helper subprocess can report a `company.thebrowser.Browser.*`
+    // bundle ID while its executable/owner name is `"Dia"` or `"Dia Helper"`.
+    // Honor an explicit Dia process name before consulting the shared bundle
+    // family so Dia is never mislabeled as Arc (#8233).
+    if [
+        process.owner_app_name.as_deref(),
+        process.process_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|name| contains_at_word_boundary(name, "dia"))
+    {
+        return Some("Dia".to_string());
+    }
+
     let bundle = process
         .owner_bundle_id
         .as_deref()
@@ -585,6 +605,8 @@ pub(crate) fn browser_name_for_bundle(bundle: &str) -> Option<&'static str> {
         Some("Google Chrome")
     } else if bundle == "com.apple.safari" || bundle.starts_with("com.apple.safari.") {
         Some("Safari")
+    } else if bundle == "company.thebrowser.dia" || bundle.starts_with("company.thebrowser.dia.") {
+        Some("Dia")
     } else if bundle.starts_with("company.thebrowser.browser") {
         Some("Arc")
     } else if bundle.starts_with("org.mozilla.firefox") {
@@ -612,7 +634,9 @@ pub(crate) fn normalize_browser_display_name(name: &str) -> String {
         "Google Chrome".to_string()
     } else if lower.contains("safari") {
         "Safari".to_string()
-    } else if lower.contains("arc") {
+    } else if contains_at_word_boundary(name, "dia") {
+        "Dia".to_string()
+    } else if contains_at_word_boundary(name, "arc") {
         "Arc".to_string()
     } else if lower.contains("firefox") {
         "Firefox".to_string()
@@ -1039,9 +1063,34 @@ async fn scan_messaging_call_signals(
 /// Run the full candidate pipeline for one snapshot: sticky tracking, optional
 /// AX fallback, profile/URL resolution, then ignore/suppression filtering.
 /// Returns `(candidates, live_candidates)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_candidates(
     db: &DatabaseManager,
+    profiles: &[MeetingDetectionProfile],
+    ignored_terms: &[String],
+    processes: &[AudioInputProcess],
+    tracker: &mut StickyProcessTracker,
+    suppressed_sessions: &mut Vec<SuppressedSession>,
+    state: &AudioProcessMeetingState,
+    now: Instant,
+) -> (Vec<ResolvedMeetingCandidate>, Vec<ResolvedMeetingCandidate>) {
+    build_candidates_with_optional_db(
+        Some(db),
+        profiles,
+        ignored_terms,
+        processes,
+        tracker,
+        suppressed_sessions,
+        state,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_candidates_with_optional_db(
+    db: Option<&DatabaseManager>,
     profiles: &[MeetingDetectionProfile],
     ignored_terms: &[String],
     processes: &[AudioInputProcess],
@@ -1063,8 +1112,14 @@ pub(crate) async fn build_candidates(
     } else {
         Vec::new()
     };
-    let mut candidates =
-        resolve_tracked_candidates(db, profiles, ignored_terms, &tracked, ax_candidates).await;
+    let mut candidates = resolve_tracked_candidates_with_optional_db(
+        db,
+        profiles,
+        ignored_terms,
+        &tracked,
+        ax_candidates,
+    )
+    .await;
 
     candidates.retain(|candidate| !matches!(candidate, ResolvedMeetingCandidate::Ignored));
 

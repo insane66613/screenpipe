@@ -534,51 +534,6 @@
       "notes": "Opt-in macOS cloud audio fallback seed."
     },
     {
-      "spec": "brain-overview.spec.ts",
-      "platforms": [
-        "windows",
-        "macos",
-        "linux"
-      ],
-      "layers": [
-        "real-ui-e2e",
-        "local-api",
-        "pipes"
-      ],
-      "features": [
-        "brain",
-        "brain-overview",
-        "brain-canvas",
-        "artifacts",
-        "pipes"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "real-user-flow",
-      "notes": "Deletes the last dashboard at 800x600, scrolls to the final starter template, verifies the real local builder keeps its generated dashboard on review through save, requires four AI-proposed Blocks to be visible on an empty Canvas before acceptance, and samples the native Canvas viewport across an AI-added Block focus to prove eased intermediate movement instead of a teleport. Also renders source-backed selectable and fixed-period Live Views, verifies dashboard switching stays available during refresh, omits fixed-period controls from view and Customize, exercises durable Canvas notes, connections, keyboard movement, navigation restore, deletion cleanup, and checks layout bounds from 800x600 through 1920x1080."
-    },
-    {
-      "spec": "brain-section.spec.ts",
-      "platforms": [
-        "windows",
-        "macos",
-        "linux"
-      ],
-      "layers": [
-        "real-ui-e2e"
-      ],
-      "features": [
-        "brain",
-        "artifacts",
-        "memories",
-        "viewer-deeplink"
-      ],
-      "criticality": "medium",
-      "confidence": "strong",
-      "ux": "real-user-flow",
-      "notes": "Brain coverage for filters, search, delete flows, selection pruning, add memory, and inline artifact markdown preview."
-    },
-    {
       "spec": "capture-frequency-floor.spec.ts",
       "platforms": [
         "macos"
@@ -1218,7 +1173,7 @@
       "criticality": "high",
       "confidence": "strong",
       "ux": "real-user-flow",
-      "notes": "Recent local Codex and Claude histories sync automatically into the same Recents stream as native Screenpipe chats. Isolated real JSONL files prove that a background provider update does not invent an unread dot when the transcript has no provider attention state, that an opened provider chat shows live thinking and running tool feedback, and that tool completion plus later assistant text arrive without a page reload for both providers. A large Claude JSON response stays compact by default and expands into readable, pretty-printed output. The primary sidebar has no import action; right-clicking View all filters by only the sources present, while the organizer exposes the same filters plus source grouping and priority or latest-update sorting. Captures sparse, crowded mixed-provider, Codex-heavy, and structured-output native UI states with one harness icon per row, expanded pinned rows, and the capped recent working set."
+      "notes": "Previously imported Codex and Claude chats remain accessible in History and are omitted from Recents. History has no import action. A crowded list of Screenpipe chats respects the recent-row cap and pinned rows. A large saved Claude JSON response stays compact by default and expands into readable output."
     },
     {
       "spec": "chat-sidebar-groups.spec.ts",
@@ -1358,34 +1313,12 @@
         "chat",
         "chat-tabs",
         "chat-split-pane",
-        "owned-browser",
-        "browser-session-consent",
         "right-panel-tabs"
       ],
       "criticality": "high",
       "confidence": "strong",
       "ux": "real-user-flow",
-      "notes": "Native pointer clicks reach tabs, close, and new-chat controls above the window drag region; unused mount placeholders do not create extra untitled tabs. Multiple real chats remain in a non-destructive working set, a second live transcript stays visible, and promoting it swaps primary composer ownership. Back-to-back owned-browser navigation and consent events keep the login prompt visible without a false loading animation, retain the current address, and render both browser chrome rows at 36px."
-    },
-    {
-      "spec": "owned-browser-tabs.spec.ts",
-      "platforms": [
-        "windows",
-        "macos"
-      ],
-      "layers": [
-        "chat-ai",
-        "real-ui-e2e"
-      ],
-      "features": [
-        "owned-browser",
-        "right-panel-tabs",
-        "native-child-webviews"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "command",
-      "notes": "A surviving app window drives two native child webviews after the home automation context is replaced, then verifies retained per-tab URLs and close cleanup through the E2E harness."
+      "notes": "Native pointer clicks reach tabs, close, and new-chat controls above the window drag region; unused mount placeholders do not create extra untitled tabs. Multiple real chats remain in a non-destructive working set, a second live transcript stays visible, and promoting it swaps primary composer ownership. The right sidebar offers files and outputs, and the retired built-in browser returns HTTP 404."
     },
     {
       "spec": "chat-source-file-preview.spec.ts",
@@ -1864,69 +1797,6 @@
       "notes": "Clicks through Home, Pipes, Timeline, Help, and Settings; verifies collapsed sidebar chrome hides recording status and restores it on expand."
     },
     {
-      "spec": "html-artifact-render.spec.ts",
-      "platforms": [
-        "windows",
-        "macos",
-        "linux"
-      ],
-      "layers": [
-        "real-ui-e2e"
-      ],
-      "features": [
-        "brain",
-        "artifacts",
-        "html-sandbox"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "real-user-flow",
-      "notes": "Registers an HTML artifact, opens it in Brain, and asserts it renders inside a sandboxed allow-scripts iframe (CSP default-src 'none') whose global <style> never leaks into the host app DOM (regression: rehype-raw repainting the whole window)."
-    },
-    {
-      "spec": "live-view-item-actions.spec.ts",
-      "platforms": [
-        "windows",
-        "macos",
-        "linux"
-      ],
-      "layers": [
-        "real-ui-e2e",
-        "local-api",
-        "pipes"
-      ],
-      "features": [
-        "brain-overview",
-        "live-view-item-actions",
-        "artifacts",
-        "pipes"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "real-user-flow",
-      "notes": "Installs the generic Commitments and Accounting Live View kits, shows Done, Later, and Not right without hover, persists snooze, correction, resolve, dismiss, and reopen decisions through the local API, verifies receipts survive reload, and captures real product screenshots."
-    },
-    {
-      "spec": "live-view-pinch-zoom.spec.ts",
-      "platforms": [
-        "macos",
-        "linux"
-      ],
-      "layers": [
-        "real-ui-e2e",
-        "tauri-command"
-      ],
-      "features": [
-        "brain-overview",
-        "live-view-canvas-pinch-zoom",
-        "live-view-canvas-click-stability"
-      ],
-      "criticality": "medium",
-      "confidence": "strong",
-      "ux": "real-user-flow",
-      "notes": "Drives the Live View canvas with the same window-scoped native-magnify payload the macOS magnification gesture recognizer emits. Asserts pinch works even when WKWebView lacks DOM focus, the recognizer takes ownership so WebKit's duplicate ctrl+wheel stops zooming while plain scroll still pans, ordinary pane, Block, and double clicks do not change the viewport, and canvas zoom stays anchored, clamped at 25%, and persisted through load_brain_view_canvas."
-    },
-    {
       "spec": "macos-ui-performance.spec.ts",
       "platforms": [
         "macos"
@@ -2306,29 +2176,6 @@
       "notes": "Fresh-install setup walk: signed-out users restoring a post-login step return to login; after account creation, the acquisition slide is reachable in the shipped order and counted by the progress bar, offers no free-text field, one tap persists through to store.bin via the real settings command, skip records nothing, and existing lifetime owners stay out of mandatory checkout."
     },
     {
-      "spec": "onboarding-h1-follow-up.spec.ts",
-      "platforms": [
-        "windows",
-        "macos",
-        "linux"
-      ],
-      "layers": [
-        "onboarding",
-        "notifications",
-        "pipes",
-        "real-ui-e2e"
-      ],
-      "features": [
-        "onboarding",
-        "notifications",
-        "pipes"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "real-user-flow",
-      "notes": "A due H1 activation runs its real Pipe, sends one visible prompt through the app-control notification server, and remains exactly-once across repeated scheduler ticks."
-    },
-    {
       "spec": "onboarding-redirect.spec.ts",
       "platforms": [
         "windows",
@@ -2371,25 +2218,6 @@
       "ux": "real-user-flow",
       "tests": 4,
       "notes": "Pre-grant reassurance in setup: the login slide carries the storage-locality line and the pause affordance on one line (the only slide every platform sees, since permissions auto-advances on non-mac); the mac permissions slide keeps that promise collapsed to a single line below the permission wheel and on expand renders the data dir the running app actually resolved rather than a reconstructed ~/.screenpipe, with an open action pointed at that path; collapsed and expanded states are both asserted to fit inside the fixed-size onboarding window; and the screenshot choice slide states the capture bounds (incognito skipped, per-app exclusions) where screenshot capture is chosen independently of sidebar visibility. The mac assertions share one visit because the slide auto-advances 600ms after all grants land."
-    },
-    {
-      "spec": "owned-browser.spec.ts",
-      "platforms": [
-        "windows",
-        "macos"
-      ],
-      "layers": [
-        "os-integration",
-        "window-lifecycle"
-      ],
-      "features": [
-        "owned-browser",
-        "window-lifecycle"
-      ],
-      "criticality": "low",
-      "confidence": "smoke",
-      "ux": "command",
-      "notes": "Embedded agent browser hides safely without an attached child."
     },
     {
       "spec": "permission-recovery.spec.ts",
@@ -3118,14 +2946,12 @@
       ],
       "features": [
         "meeting-notes",
-        "brain-overview",
-        "live-views",
         "connections"
       ],
       "criticality": "high",
       "confidence": "strong",
       "ux": "real-user-flow",
-      "notes": "Exercises the Send snapshot dialog from meeting notes and Live Views across disconnected setup, connected direct-send, receipt, and Chat-draft destinations, with mocked connection APIs and screenshot coverage."
+      "notes": "Exercises the Send snapshot dialog from meeting notes across disconnected setup, connected direct-send, receipt, and Chat-draft destinations, with mocked connection APIs and screenshot coverage."
     },
     {
       "spec": "zz-account-basic-upgrade-billing.spec.ts",
@@ -3254,64 +3080,6 @@
       "notes": "Logout must not be resurrected by an in-flight loadUser. Logs in via a synthetic deep-link (?api_key=) with a mocked /api/user fetch, makes the fetch slow, fires it, then clicks logout while it is pending and asserts the slow response cannot re-write the user (the 'logout needs two clicks' bug). Covers the auth-generation guard in use-settings.tsx."
     },
     {
-      "spec": "zz-owned-browser-background-nav.spec.ts",
-      "platforms": [
-        "windows",
-        "macos"
-      ],
-      "layers": [
-        "os-integration",
-        "window-lifecycle"
-      ],
-      "features": [
-        "owned-browser",
-        "window-lifecycle"
-      ],
-      "criticality": "low",
-      "confidence": "smoke",
-      "ux": "command",
-      "notes": "Owned browser background navigation visibility."
-    },
-    {
-      "spec": "zzz-browser-state-chat-switch.spec.ts",
-      "platforms": [
-        "windows",
-        "macos"
-      ],
-      "layers": [
-        "real-ui-e2e",
-        "storage-privacy"
-      ],
-      "features": [
-        "chat",
-        "owned-browser"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "synthetic",
-      "notes": "Synthetic E2E (zzz- prefix, search-driven): starts from a fresh chat with no conversation file, seeds browser state before the first durable save, then verifies auto-save persists that state and it survives a switch away and back. Keeps native visibility assertions out of this spec because post-zz window state is too brittle; deeper save/merge coverage lives in focused tests."
-    },
-    {
-      "spec": "zzz-owned-browser-headless.spec.ts",
-      "platforms": [
-        "windows",
-        "macos"
-      ],
-      "layers": [
-        "os-integration",
-        "window-lifecycle",
-        "local-api"
-      ],
-      "features": [
-        "owned-browser",
-        "window-lifecycle"
-      ],
-      "criticality": "high",
-      "confidence": "strong",
-      "ux": "mixed",
-      "notes": "Headless owned browser for background pipes (#4248): with the sidebar never opened, a background eval and navigate-and-scrape over the local API lazily create a hidden offscreen child webview, return a real JS result (6*7 -> 42; document.readyState), and stay invisible; is_ready reflects real serviceability; the same singleton is then adopted into the sidebar panel (page state survives, no second webview). Search-driven and runs last because attaching the child to home tears down home's WebDriver handle."
-    },
-    {
       "spec": "starred-session-popover.spec.ts",
       "platforms": [
         "macos",
@@ -3330,6 +3098,25 @@
       "confidence": "partial",
       "ux": "real-user-flow",
       "notes": "Opens the floating star panel through the web toolbar when present or the shared native command, saves a 15-minute session against the isolated backend, and checks Escape, close, reopen, and that Home stays hidden. Runs without app activation; actual Space/focus transitions still need desktop acceptance."
+    },
+    {
+      "spec": "screenshot-frame-rate-windows.spec.ts",
+      "platforms": [
+        "windows"
+      ],
+      "layers": [
+        "capture-ocr",
+        "settings",
+        "real-ui-e2e"
+      ],
+      "features": [
+        "capture-ocr",
+        "settings-recording"
+      ],
+      "criticality": "high",
+      "confidence": "conditional",
+      "ux": "real-user-flow",
+      "notes": "Recording-enabled Windows VM: verifies 2 fps default and persisted setting, live 2/24/4 native changes, pause/resume, and retained privacy-filtered screenshots using owned color fixtures."
     }
   ]
 }

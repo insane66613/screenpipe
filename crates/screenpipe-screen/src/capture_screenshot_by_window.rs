@@ -220,13 +220,16 @@ pub struct CapturedWindow {
     pub window_height: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowFilters {
     ignore_patterns: Vec<WindowPattern>,
     include_patterns: Vec<WindowPattern>,
     legacy_ignored_urls: Vec<String>,
     title_block_patterns: Vec<String>,
     url_policy: screenpipe_a11y::url_filter::UrlPolicy,
+    streaming_mode: bool,
+    #[cfg(feature = "screenshot-benchmark")]
+    benchmark_cpu_masks: bool,
 }
 
 impl WindowFilters {
@@ -262,11 +265,45 @@ impl WindowFilters {
             legacy_ignored_urls,
             title_block_patterns,
             url_policy: screenpipe_a11y::url_filter::UrlPolicy::new(ignored_urls, included_urls),
+            streaming_mode: false,
+            #[cfg(feature = "screenshot-benchmark")]
+            benchmark_cpu_masks: false,
         }
     }
 
     /// Apps that are always excluded — system lock screen processes.
     const BUILTIN_IGNORED: &'static [&'static str] = &["loginwindow", "logonui"];
+
+    /// Streaming mode uses the persistent display stream and masks confirmed
+    /// excluded windows in place.
+    pub fn with_streaming_mode(mut self, enabled: bool) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let supported = cfg!(target_os = "windows");
+        #[cfg(target_os = "macos")]
+        let supported = cidre::api::macos_available("14.0");
+        self.streaming_mode = enabled && supported;
+        self
+    }
+
+    pub fn streaming_mode(&self) -> bool {
+        self.streaming_mode
+    }
+
+    #[cfg(feature = "screenshot-benchmark")]
+    #[doc(hidden)]
+    pub fn with_benchmark_cpu_masks(mut self) -> Self {
+        self.benchmark_cpu_masks = true;
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn uses_streaming_gpu(&self) -> bool {
+        #[cfg(feature = "screenshot-benchmark")]
+        if self.benchmark_cpu_masks {
+            return false;
+        }
+        self.streaming_mode()
+    }
 
     /// Explicit include/exclude patterns require isolated window pixels.
     pub fn has_window_patterns(&self) -> bool {
@@ -279,6 +316,14 @@ impl WindowFilters {
         self.ignore_patterns.is_empty()
             && self.include_patterns.is_empty()
             && !self.url_policy.is_active()
+    }
+
+    /// True when the window is confirmed excluded by built-in or user ignore rules.
+    pub fn is_ignored(&self, app_name: &str, title: &str) -> bool {
+        let app_name_lower = app_name.to_lowercase();
+        let title_lower = title.to_lowercase();
+        Self::BUILTIN_IGNORED.iter().any(|b| app_name_lower == *b)
+            || window_pattern::matches_any(&self.ignore_patterns, &app_name_lower, &title_lower)
     }
 
     /// O(n) over ignore + include patterns. Patterns support an optional
@@ -1242,8 +1287,8 @@ pub async fn capture_all_visible_windows(
                 None
             };
 
-            // Native apps keep their app/window policy. Browser content must
-            // provide a usable URL when URL rules are active.
+            // Native apps and browsers without a confirmed disallowed URL remain
+            // governed by app/window filters.
             if !window_filters.should_capture_window_url(Some(&app_name), browser_url.as_deref()) {
                 tracing::info!(
                     "Privacy filter: skipping window because its browser URL did not pass policy"
@@ -1289,6 +1334,24 @@ pub async fn capture_all_visible_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn streaming_mode_selects_gpu_masks() {
+        let filters = WindowFilters::new(&[], &[], &[]);
+        assert!(!filters.uses_streaming_gpu());
+
+        #[cfg(target_os = "macos")]
+        if !cidre::api::macos_available("14.0") {
+            return;
+        }
+
+        let streaming = filters.with_streaming_mode(true);
+        assert!(streaming.uses_streaming_gpu());
+
+        #[cfg(feature = "screenshot-benchmark")]
+        assert!(!streaming.with_benchmark_cpu_masks().uses_streaming_gpu());
+    }
 
     fn domain_rule(
         domain: &str,
@@ -1375,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_url_policy_requires_matching_detected_browser_url() {
+    fn structured_url_policy_blocks_confirmed_non_matching_urls_and_allows_unconfirmed() {
         let filters = WindowFilters::with_url_rules(
             &[],
             &[],
@@ -1388,7 +1451,9 @@ mod tests {
         assert!(!filters.should_capture_url(Some("https://abc.worktrace.ai")));
         assert!(!filters.should_capture_url(Some("https://deep.abc.worktrace.ai")));
         assert!(!filters.should_capture_url(Some("https://notworktrace.ai")));
-        assert!(!filters.should_capture_url(None));
+        assert!(filters.should_capture_url(None));
+        assert!(filters.should_capture_window_url(Some("Google Chrome"), None));
+        assert!(filters.should_capture_window_url(Some("msedge"), None));
         assert!(filters.has_url_allowlist());
     }
 

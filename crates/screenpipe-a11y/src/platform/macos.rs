@@ -15,7 +15,9 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
+#[cfg(test)]
 use screenpipe_core::pii_removal::remove_pii;
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicPtr, Ordering};
 use std::sync::Arc;
@@ -53,6 +55,8 @@ static AX_QUERY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// sets, so it only ever acts as a backstop: `AXUIElementSetMessagingTimeout`
 /// on a specific element still overrides it for that element.
 const AX_DEFAULT_TIMEOUT_SECS: f32 = 1.0;
+// Existing interaction-metadata reads use this shorter per-element bound.
+const AX_METADATA_TIMEOUT_SECS: f32 = 0.1;
 
 /// Keep click attribution recent enough that a delayed AX hit-test cannot
 /// accidentally describe a window that moved under the recorded coordinate.
@@ -564,7 +568,7 @@ fn spawn_clipboard_worker_thread(
                     || {
                         with_allowed_focus(&current_focus, |focus| {
                             let (generation, content) =
-                                clipboard_snapshot(req.capture_content, req.apply_pii)?;
+                                clipboard_snapshot(req.capture_content, req.pii_removal_scope)?;
                             let event = clipboard_event(req.operation, content, req.start, &focus);
                             Some(((req.operation != 'v').then_some(generation), event))
                         })
@@ -582,7 +586,10 @@ fn spawn_clipboard_worker_thread(
 
 /// Read content and its pasteboard identity together, then process the stable
 /// content outside the snapshot window. Both native producers use this policy.
-fn clipboard_snapshot(capture_content: bool, apply_pii: bool) -> Option<(i64, Option<String>)> {
+fn clipboard_snapshot(
+    capture_content: bool,
+    scope: PiiRemovalScope,
+) -> Option<(i64, Option<String>)> {
     let (generation, content) = stable_snapshot(get_clipboard_change_count, || {
         if capture_content {
             let _pool = cidre::objc::AutoreleasePoolPage::push();
@@ -591,15 +598,23 @@ fn clipboard_snapshot(capture_content: bool, apply_pii: bool) -> Option<(i64, Op
             None
         }
     })?;
-    let content = content.map(|text| {
-        let truncated = truncate(&text, 1000);
-        if apply_pii {
-            remove_pii(&truncated)
-        } else {
-            truncated
-        }
-    });
-    Some((generation, content))
+    Some((
+        generation,
+        content.map(|text| prepare_clipboard_text(text, scope)),
+    ))
+}
+
+fn prepare_clipboard_text(mut text: String, scope: PiiRemovalScope) -> String {
+    scope.redact_in_place(&mut text);
+    text
+}
+
+fn clipboard_pii_scope(config: &UiCaptureConfig) -> PiiRemovalScope {
+    if config.apply_pii_removal {
+        config.pii_removal_scope
+    } else {
+        PiiRemovalScope::Disabled
+    }
 }
 
 fn clipboard_event(
@@ -704,7 +719,7 @@ fn run_clipboard_poller(
                 with_allowed_focus(&current_focus, |focus| {
                     let (generation, content) = clipboard_snapshot(
                         config.capture_clipboard_content,
-                        config.apply_pii_removal,
+                        clipboard_pii_scope(&config),
                     )?;
                     observed_generation = Some(generation);
                     let event = clipboard_event(CLIPBOARD_OP_POLLED, content, start, &focus);
@@ -774,7 +789,7 @@ struct ClipboardRequest {
     operation: char,
     delay_ms: u64,
     capture_content: bool,
-    apply_pii: bool,
+    pii_removal_scope: PiiRemovalScope,
     start: Instant,
     tx: Sender<UiEvent>,
 }
@@ -954,7 +969,7 @@ fn redact_text_event(mut event: UiEvent, config: &UiCaptureConfig) -> UiEvent {
             char_count,
         } = &mut event.data
         {
-            *content = remove_pii(content);
+            config.pii_removal_scope.redact_in_place(content);
             *char_count = Some(content.chars().count());
         }
     }
@@ -1354,7 +1369,7 @@ extern "C" fn tap_callback(
                         operation,
                         delay_ms: delay,
                         capture_content: state.config.capture_clipboard_content,
-                        apply_pii: state.config.apply_pii_removal,
+                        pii_removal_scope: clipboard_pii_scope(&state.config),
                         start: state.start,
                         tx: state.tx.clone(),
                     });
@@ -1914,7 +1929,7 @@ fn find_labeled_descendant_at(
         // Each child is its own AX ref — cap its messaging timeout so a busy
         // app costs at most ~0.1s per read instead of the ~6s macOS default
         // (tree-walker pattern, tree/macos.rs).
-        let _ = child.set_messaging_timeout_secs(0.1);
+        let _ = child.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
         let Some(b) = get_element_bounds(child) else {
             continue;
         };
@@ -1973,7 +1988,7 @@ fn capture_click_at_position(
         // the window may expose only native chrome and no page/address URL.
         // This is a read, avoiding explicit screen-reader flag changes.
         let app = ax::UiElement::with_app_pid(request.app_pid);
-        let _ = app.set_messaging_timeout_secs(0.1);
+        let _ = app.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
         let _ = app.role();
     }
 
@@ -2021,7 +2036,7 @@ fn capture_click_at_position(
     // indexing) would stall this worker for seconds while it holds
     // AX_QUERY_LOCK, and the bounded ctx channel would then silently drop the
     // next clicks' context. Cap it like the tree walker does (tree/macos.rs).
-    let _ = elem.set_messaging_timeout_secs(0.1);
+    let _ = elem.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
 
     // Firefox page elements can omit AXWindow. Resolve the clicked ancestry,
     // never AXFocusedWindow (which can describe another window at mouse-down).
@@ -2039,7 +2054,7 @@ fn capture_click_at_position(
             return None;
         }
     };
-    let _ = window.set_messaging_timeout_secs(0.1);
+    let _ = window.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
     let raw_window_title = get_string_attr(&window, ax::attr::title())
         .or_else(|| get_string_attr(&window, ax::attr::desc()));
 
@@ -2105,6 +2120,53 @@ fn native_window_id(window: &ax::UiElement) -> Result<u32, String> {
     }
 }
 
+fn sharing_session_button(role: Option<&str>, title: Option<&str>) -> bool {
+    role == Some("AXButton") && title == Some("WindowSharingSessionButton")
+}
+
+/// Positively identify AppKit's window-sharing controls, not user dialogs.
+/// The native AX child marker is observed on macOS 26/27, not a public SDK
+/// constant. Unknown elements remain ordinary content. Match exact native
+/// window IDs; window titles, dimensions and screen positions are not identity.
+pub fn window_sharing_control_ids(pid: i32) -> Result<Vec<u32>, String> {
+    if !ax::is_process_trusted() {
+        return Err(
+            "Accessibility permission unavailable for sharing-control identification".into(),
+        );
+    }
+    let _query = AX_QUERY_LOCK.try_lock().ok_or("AX metadata query busy")?;
+    let app = ax::UiElement::with_app_pid(pid);
+    let _ = app.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
+    let value = app
+        .attr_value(ax::attr::windows())
+        .map_err(|error| format!("sharing-control AXWindows read failed: {error:?}"))?;
+    if value.get_type_id() != cf::Array::type_id() {
+        return Err("sharing-control AXWindows was not an array".into());
+    }
+    let windows: &cf::ArrayOf<ax::UiElement> = unsafe { std::mem::transmute(&*value) };
+    let mut ids = Vec::new();
+    for window in windows.iter() {
+        let _ = window.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
+        if window.pid().ok() != Some(pid) {
+            continue;
+        }
+        let Ok(children) = window.children() else {
+            continue;
+        };
+        for child in children.iter() {
+            let _ = child.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
+            if sharing_session_button(
+                get_string_attr(child, ax::attr::role()).as_deref(),
+                get_string_attr(child, ax::attr::title()).as_deref(),
+            ) {
+                ids.push(native_window_id(window)?);
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
 fn clicked_window_for_receiver(
     request: &ContextCaptureRequest,
 ) -> Result<Retained<ax::UiElement>, String> {
@@ -2112,7 +2174,7 @@ fn clicked_window_for_receiver(
         .window_id
         .ok_or("CGEvent receiver window ID missing")?;
     let app = ax::UiElement::with_app_pid(request.app_pid);
-    let _ = app.set_messaging_timeout_secs(0.1);
+    let _ = app.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
     let value = app
         .attr_value(ax::attr::windows())
         .map_err(|error| format!("receiver AXWindows read failed: {error:?}"))?;
@@ -2122,7 +2184,7 @@ fn clicked_window_for_receiver(
     let windows: &cf::ArrayOf<ax::UiElement> = unsafe { std::mem::transmute(&*value) };
     let mut last_error = "receiver window is no longer present".to_string();
     for window in windows.iter() {
-        let _ = window.set_messaging_timeout_secs(0.1);
+        let _ = window.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
         match native_window_id(window) {
             Ok(id) if id == wanted => {
                 validate_click_element_pid(
@@ -2165,7 +2227,7 @@ fn resolve_clicked_window(
             ));
         }
         seen.push(current.retained());
-        let _ = current.set_messaging_timeout_secs(0.1);
+        let _ = current.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
         validate_click_element_pid(target_pid, current.pid().ok(), std::process::id() as i32)
             .map_err(|reason| format!("AXWindow read failed: {window_error:?}; clicked ancestor identity rejected: {reason:?}"))?;
         if role_string(&current).as_deref() == Some("AXWindow") {
@@ -2395,7 +2457,7 @@ fn build_click_element_context(
     if config.apply_pii_removal {
         for hop in &mut chain {
             if let Some(n) = hop.name.take() {
-                hop.name = Some(remove_pii(&n));
+                hop.name = Some(config.pii_removal_scope.redact(&n));
             }
         }
     }
@@ -2415,7 +2477,7 @@ fn build_click_element_context(
         value: value.map(|s| {
             let truncated = truncate(&s, 500);
             if config.apply_pii_removal {
-                remove_pii(&truncated)
+                config.pii_removal_scope.redact(&truncated)
             } else {
                 truncated
             }
@@ -2471,7 +2533,7 @@ fn collect_ancestor_chain(
         let node_elem: &ax::UiElement = unsafe { std::mem::transmute(&*node) };
         // Per-hop cap: each ancestor is a NEW AXUIElement ref, so the
         // timeout set on the hit-test element does not carry over.
-        let _ = node_elem.set_messaging_timeout_secs(0.1);
+        let _ = node_elem.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
         let Some(role) = role_string(node_elem) else {
             break;
         };
@@ -2529,6 +2591,22 @@ fn get_string_attr(elem: &ax::UiElement, attr: &ax::Attr) -> Option<String> {
     })
 }
 
+/// Read only the focused window's geometry, without walking or extracting text.
+/// Cursor location and notification caches are not evidence of window ownership.
+pub fn get_focused_window_bounds_fresh() -> Option<ElementBounds> {
+    ensure_global_ax_timeout();
+    let pid = get_focused_pid_fresh()?;
+    let app = ax::UiElement::with_app_pid(pid);
+    let focused = app.attr_value(ax::attr::focused_window()).ok()?;
+    if focused.get_type_id() != ax::UiElement::type_id() {
+        return None;
+    }
+    // Safety: the AX type was checked above and `focused` retains the element.
+    let window: &ax::UiElement = unsafe { std::mem::transmute(&*focused) };
+    let bounds = get_element_bounds(window)?;
+    (get_focused_pid_fresh() == Some(pid)).then_some(bounds)
+}
+
 fn get_focused_window_title(pid: i32) -> Option<String> {
     let app = ax::UiElement::with_app_pid(pid);
 
@@ -2536,7 +2614,7 @@ fn get_focused_window_title(pid: i32) -> Option<String> {
     // frequent unbounded read we make. Match the 0.1s the click/context paths
     // already use rather than leaning on the 1s process default: a slow app
     // should cost us a missing title, not a stalled observer thread.
-    let _ = app.set_messaging_timeout_secs(0.1);
+    let _ = app.set_messaging_timeout_secs(AX_METADATA_TIMEOUT_SECS);
 
     let focused = app.attr_value(ax::attr::focused_window()).ok()?;
 
@@ -2634,7 +2712,7 @@ fn build_element_context(elem: &ax::UiElement, config: &UiCaptureConfig) -> Opti
         value: value.map(|s| {
             let truncated = truncate(&s, 1000); // Allow more text for input fields
             if config.apply_pii_removal {
-                remove_pii(&truncated)
+                config.pii_removal_scope.redact(&truncated)
             } else {
                 truncated
             }
@@ -3257,6 +3335,24 @@ mod macos_click_attribution_eval;
 mod tests {
     use super::*;
 
+    #[test]
+    fn sharing_control_requires_the_native_button_marker() {
+        assert!(sharing_session_button(
+            Some("AXButton"),
+            Some("WindowSharingSessionButton")
+        ));
+        assert!(!sharing_session_button(Some("AXButton"), Some("Window")));
+        assert!(!sharing_session_button(
+            Some("AXDialog"),
+            Some("WindowSharingSessionButton")
+        ));
+        assert!(!sharing_session_button(
+            None,
+            Some("WindowSharingSessionButton")
+        ));
+        assert!(!sharing_session_button(Some("AXButton"), None));
+    }
+
     /// The AX observer thread loops on `run_in_mode`. Two of the four results
     /// come back instantly: `Finished` when the mode has no sources or timers
     /// left, and `Stopped` after `CFRunLoopStop`. Looping straight back in on
@@ -3637,6 +3733,36 @@ mod tests {
         }
         let result = get_clipboard();
         assert_eq!(result, Some(unicode_text.to_string()));
+    }
+
+    #[test]
+    fn clipboard_capture_preserves_text_past_the_old_cap() {
+        let full = "注文 ✓ ".repeat(1500);
+        assert_eq!(
+            prepare_clipboard_text(full.clone(), PiiRemovalScope::Disabled),
+            full
+        );
+        assert_eq!(
+            prepare_clipboard_text(full.clone(), PiiRemovalScope::All),
+            remove_pii(&full)
+        );
+    }
+
+    #[test]
+    fn pii_removal_scope_keeps_contact_details_in_input_events() {
+        let config = UiCaptureConfig {
+            pii_removal_scope: PiiRemovalScope::SecretsOnly,
+            ..UiCaptureConfig::default()
+        };
+        let raw = "jane@example.com password: sample-password";
+        let expected = "jane@example.com password: [PASSWORD]";
+        let event = UiEvent::text(Utc::now(), 0, raw.into());
+        let sanitized = redact_text_event(event, &config);
+        assert_eq!(sanitized.text_content(), Some(expected));
+        assert_eq!(
+            prepare_clipboard_text(raw.into(), clipboard_pii_scope(&config)),
+            expected
+        );
     }
 
     #[test]

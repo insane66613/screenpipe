@@ -64,6 +64,10 @@ struct GoogleCalendarEventDto {
     is_all_day: bool,
     #[serde(default)]
     exclude_from_meeting_detection: bool,
+    #[serde(default)]
+    reminder_participation: crate::calendar::ReminderParticipation,
+    #[serde(default)]
+    calendar_event_url: Option<String>,
 }
 
 pub async fn start_google_calendar_publisher(app: AppHandle) {
@@ -76,6 +80,7 @@ pub async fn start_google_calendar_publisher(app: AppHandle) {
     loop {
         if let Some((port, api_key)) = local_api_config(&app).await {
             match fetch_accounts(&client, port, api_key.as_deref()).await {
+                _ if crate::enterprise_policy::is_app_ui_hidden() => {}
                 Ok(snapshots) => {
                     interval = if snapshots.is_empty() {
                         NOT_CONNECTED_POLL_INTERVAL
@@ -119,6 +124,7 @@ pub async fn start_google_calendar_publisher(app: AppHandle) {
 #[derive(Deserialize)]
 struct GoogleAccountSnapshot {
     instance: Option<String>,
+    account_email: Option<String>,
     events: Option<Vec<GoogleCalendarEventDto>>,
     error: Option<String>,
 }
@@ -144,11 +150,25 @@ fn account_updates(
         .map(|source| (source.clone(), Ok(Vec::new())))
         .collect();
     for snapshot in snapshots {
-        let result = snapshot.events.map(meeting_event_items).ok_or_else(|| {
-            snapshot
-                .error
-                .unwrap_or_else(|| "account snapshot unavailable".into())
-        });
+        let result = snapshot
+            .events
+            .map(|events| {
+                let email = snapshot
+                    .instance
+                    .as_deref()
+                    .filter(|instance| instance.contains('@'))
+                    .or(snapshot.account_email.as_deref());
+                let mut items = meeting_event_items(events);
+                for item in &mut items {
+                    item.reminder_account_email = email.map(str::to_owned);
+                }
+                items
+            })
+            .ok_or_else(|| {
+                snapshot
+                    .error
+                    .unwrap_or_else(|| "account snapshot unavailable".into())
+            });
         updates.push((account_source(snapshot.instance.as_deref()), result));
     }
     *previous = current;
@@ -178,6 +198,9 @@ async fn fetch_accounts(
 async fn local_api_config(app: &AppHandle) -> Option<(u16, Option<String>)> {
     let state = app.try_state::<crate::recording::RecordingState>()?;
     let guard = state.server.lock().await;
+    if crate::enterprise_policy::is_app_ui_hidden() {
+        return None;
+    }
     let core = guard.as_ref()?;
     Some((core.port, core.local_api_key.clone()))
 }
@@ -214,6 +237,9 @@ fn into_calendar_event_item(event: GoogleCalendarEventDto) -> CalendarEventItem 
         attendees: event.attendees,
         location: event.location,
         meeting_url: event.meeting_url,
+        reminder_account_email: None,
+        reminder_participation: event.reminder_participation,
+        calendar_event_url: event.calendar_event_url,
         calendar_name: event.calendar_name.unwrap_or_else(|| "primary".to_string()),
         is_all_day: event.is_all_day,
         source: "google".to_string(),
@@ -257,7 +283,7 @@ mod tests {
         );
         let snapshots = serde_json::from_value(json!([
             {"instance":"personal@example.test", "events":[events[0]], "error":null},
-            {"instance":"work@example.test", "events":[events[1], events[2]], "error":null}
+            {"instance":null, "account_email":"work@example.test", "events":[events[1], events[2]], "error":null}
         ]))
         .unwrap();
         let updates = account_updates(&mut BTreeSet::new(), snapshots);
@@ -268,6 +294,14 @@ mod tests {
             ["call", "next-call"]
         );
         assert_eq!(published[0].meeting_url, published[1].meeting_url);
+        assert_eq!(
+            published[0].reminder_account_email.as_deref(),
+            Some("work@example.test")
+        );
+        assert!(serde_json::to_value(&published[0])
+            .unwrap()
+            .get("reminderAccountEmail")
+            .is_none());
     }
 
     #[tokio::test]
@@ -290,7 +324,12 @@ mod tests {
         let updates: BTreeMap<_, _> = account_updates(&mut previous, response)
             .into_iter()
             .collect();
-        assert_eq!(updates[&healthy].as_ref().unwrap()[0].id, "new-meeting");
+        let healthy_event = &updates[&healthy].as_ref().unwrap()[0];
+        assert_eq!(healthy_event.id, "new-meeting");
+        assert_eq!(
+            healthy_event.reminder_account_email.as_deref(),
+            Some("healthy@example.com")
+        );
         assert_eq!(
             updates[&failed].as_ref().unwrap_err(),
             "calendar_list: HTTP 503"

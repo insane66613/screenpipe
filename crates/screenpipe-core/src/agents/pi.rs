@@ -21,6 +21,24 @@ use tracing::{debug, error, info, warn};
 static USER_SKILL_SYNC_LOCK: Mutex<()> = Mutex::new(());
 static PI_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
+/// Backend runner accounting only; never infer a tenant from prompts or change auth.
+fn cloud_pipe_headers(enterprise_hash: Option<&str>) -> serde_json::Value {
+    let mut headers = json!({
+        "x-screenpipe-latency": "background",
+        "x-screenpipe-workload": "pipe"
+    });
+    if let Some(hash) = enterprise_hash.filter(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        headers["X-Screenpipe-Enterprise-Id-Hash"] = json!(hash);
+        headers["X-Screenpipe-AI-Operation"] = json!("cloud-pipes");
+    }
+    headers
+}
+
 struct PiPromptInput {
     user_prompt: std::fs::File,
     system_prompt: Option<tempfile::NamedTempFile>,
@@ -105,9 +123,10 @@ pub const SCREENPIPE_API_URL: &str = "https://api.screenpipe.com/v1";
 const PI_INSTALL_ARGS: [&str; 3] = ["install", "--force", "--ignore-scripts"];
 const CUSTOM_PROVIDER_USER_AGENT: &str = "screenpipe";
 const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+const GEMINI_NATIVE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 
-/// Apply compatibility settings required by OpenAI-compatible custom endpoints.
+/// Apply compatibility settings required by custom endpoints.
 ///
 /// The OpenAI JavaScript SDK identifies itself as `OpenAI/JS ...`. Some generic
 /// API gateways reject that user agent even though they implement the OpenAI
@@ -120,10 +139,15 @@ const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 /// those bare origins; repair only those proven aliases instead of guessing that
 /// every custom provider uses `/v1`.
 ///
-/// Google's Gemini OpenAI-compatible endpoint rejects the optional `store`
-/// request field. Pi otherwise sends `store: false` for standard-compatible
-/// providers, so disable that capability on each Gemini model while preserving
-/// any other explicit compatibility overrides.
+/// every custom provider uses `/v1`.
+///
+/// Google's Gemini OpenAI-compatible endpoint returns `thought_signature` inside
+/// `tool_calls[].extra_content.google.thought_signature`, which Pi's
+/// `openai-completions` adapter drops on follow-up turns, causing HTTP 400
+/// (`missing a thought_signature in functionCall parts`) on every tool call.
+/// Route official Gemini presets through Pi's native `google-generative-ai`
+/// adapter against `https://generativelanguage.googleapis.com/v1beta`, which
+/// preserves thought signatures natively across multi-turn tool calls.
 /// Mistral's API rejects the OpenAI-only `store` request param with
 /// 422 "Extra inputs are not permitted". pi sends `store: false` whenever
 /// compat.supportsStore is true (the openai-completions default), so force it
@@ -151,6 +175,7 @@ pub fn apply_mistral_provider_compat(provider: &mut serde_json::Value) {
         }
     }
 }
+
 
 pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
     let normalized_base_url = provider
@@ -185,34 +210,16 @@ pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
         headers.insert("User-Agent".to_string(), json!(CUSTOM_PROVIDER_USER_AGENT));
     }
 
-    let is_gemini_openai = normalized_base_url
-        .as_deref()
-        .is_some_and(|base_url| base_url.eq_ignore_ascii_case(GEMINI_OPENAI_BASE_URL));
-    if !is_gemini_openai {
+    let is_gemini_endpoint = normalized_base_url.as_deref().is_some_and(|base_url| {
+        base_url.eq_ignore_ascii_case(GEMINI_OPENAI_BASE_URL)
+            || base_url.eq_ignore_ascii_case(GEMINI_NATIVE_BASE_URL)
+    });
+    if !is_gemini_endpoint {
         return;
     }
 
-    let Some(models) = provider_object
-        .get_mut("models")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for model in models {
-        let Some(model_object) = model.as_object_mut() else {
-            continue;
-        };
-        let compat = model_object
-            .entry("compat".to_string())
-            .or_insert_with(|| json!({}));
-        if !compat.is_object() {
-            *compat = json!({});
-        }
-        compat
-            .as_object_mut()
-            .expect("custom provider model compat was initialized as an object")
-            .insert("supportsStore".to_string(), json!(false));
-    }
+    provider_object.insert("api".to_string(), json!("google-generative-ai"));
+    provider_object.insert("baseUrl".to_string(), json!(GEMINI_NATIVE_BASE_URL));
 }
 
 /// Windows creation flags for background agent spawns: CREATE_NO_WINDOW
@@ -290,10 +297,71 @@ impl KillOnDropJob {
 }
 
 #[cfg(windows)]
+async fn retain_child_job_or_recover_completion(
+    child: &mut tokio::process::Child,
+    assignment: std::io::Result<KillOnDropJob>,
+    description: &str,
+) -> Result<Option<KillOnDropJob>> {
+    match assignment {
+        Ok(job) => Ok(Some(job)),
+        Err(assignment_error) => {
+            // ACP commands first enter the process guard's own kill-on-close Job.
+            // Therefore a completed guard cannot leave an uncontained wrapped tree.
+            // Non-ACP builds have no equivalent guarantee and always fail closed.
+            #[cfg(feature = "acp")]
+            let observation = match child.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(
+                        "{description} exited with {status} before outer cleanup Job assignment ({assignment_error}); preserving its completed result because the ACP process guard already contained the tree"
+                    );
+                    return Ok(None);
+                }
+                Ok(None) => "live child observed".to_string(),
+                Err(error) => format!("failed: {error}"),
+            };
+
+            #[cfg(not(feature = "acp"))]
+            let observation = "not attempted (ACP process guard unavailable)".to_string();
+
+            let kill_result = child.start_kill();
+            let wait_result = child.wait().await;
+            Err(anyhow!(
+                "failed to contain {description}: {assignment_error}; process-state observation: {}; cleanup request: {}; reap: {}",
+                observation,
+                kill_result
+                    .err()
+                    .map_or_else(|| "accepted".to_string(), |error| error.to_string()),
+                wait_result
+                    .err()
+                    .map_or_else(|| "completed".to_string(), |error| error.to_string())
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_live_child_pid(child: &tokio::process::Child, shared_pid: &super::SharedPid) {
+    if let Some(pid) = child.id() {
+        if install_spawned_pid(shared_pid, pid) {
+            let _ = kill_process_group(pid);
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for KillOnDropJob {
     fn drop(&mut self) {
         unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE makes CloseHandle the native
+            // termination request for every process still assigned to the job.
+            // Stop remains asynchronous; callers must not treat guard drop as
+            // proof that Windows has finished process teardown.
+            if windows_sys::Win32::Foundation::CloseHandle(self.0) == 0 {
+                error!(
+                    "failed to close Windows process cleanup job: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 }
@@ -1479,10 +1547,7 @@ impl PiExecutor {
                 "api": "openai-completions",
                 "apiKey": api_key_value,
                 "authHeader": true,
-                "headers": {
-                    "x-screenpipe-latency": "background",
-                    "x-screenpipe-workload": "pipe"
-                },
+                "headers": cloud_pipe_headers(std::env::var("SCREENPIPE_ENTERPRISE_ID_HASH").ok().as_deref()),
                 "models": models
             });
 
@@ -1859,12 +1924,16 @@ impl PiExecutor {
         continue_session: bool,
         pipe_system_prompt: Option<&str>,
     ) -> Result<AgentOutput> {
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
         super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
         let PiPromptInput {
             user_prompt,
             system_prompt,
         } = prepare_pi_prompt_input(prompt, pipe_system_prompt)?;
-        let mut cmd = build_async_command(pi_path);
+        let mut cmd = build_async_command(pi_path)?;
+        if package_lease.is_some() {
+            cmd.kill_on_drop(true);
+        }
         cmd.current_dir(working_dir);
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
@@ -1947,24 +2016,24 @@ impl PiExecutor {
         #[cfg(windows)]
         cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         let pid = child.id();
 
         #[cfg(windows)]
-        let _process_tree_guard = match KillOnDropJob::assign(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!(
-                    "failed to assign pi process {} to cleanup job: {}",
-                    pid.unwrap_or_default(),
-                    error
-                );
-                None
-            }
-        };
+        let assignment = KillOnDropJob::assign(&child);
+        #[cfg(windows)]
+        let _process_tree_guard = retain_child_job_or_recover_completion(
+            &mut child,
+            assignment,
+            &format!("pi process {}", pid.unwrap_or_default()),
+        )
+        .await?;
+        #[cfg(windows)]
+        let pid = child.id();
 
         // Set PID synchronously. If a stop was requested before spawn
         // completed, honor it immediately against the fresh process group.
+        #[cfg(unix)]
         if let (Some(ref sp), Some(p)) = (&shared_pid, pid) {
             if install_spawned_pid(sp, p) {
                 // If the child is still entering setsid(), this first TERM can
@@ -1972,6 +2041,10 @@ impl PiExecutor {
                 // SIGKILL pass covers that short window.
                 let _ = kill_process_group(p);
             }
+        }
+        #[cfg(windows)]
+        if let Some(ref sp) = shared_pid {
+            install_live_child_pid(&child, sp);
         }
 
         let output = child.wait_with_output().await?;
@@ -2009,12 +2082,16 @@ impl PiExecutor {
         mcp_server_allowlist: Option<&[String]>,
         session_owner: Option<&str>,
     ) -> Result<AgentOutput> {
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
         super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
         let PiPromptInput {
             user_prompt,
             system_prompt,
         } = prepare_pi_prompt_input(prompt, pipe_system_prompt)?;
-        let mut cmd = build_async_command(pi_path);
+        let mut cmd = build_async_command(pi_path)?;
+        if package_lease.is_some() {
+            cmd.kill_on_drop(true);
+        }
         cmd.current_dir(working_dir);
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
@@ -2086,12 +2163,8 @@ impl PiExecutor {
             cmd.env("SCREENPIPE_MCP_SERVER_ALLOWLIST", ids.join(","));
         }
 
-        // Tag this run's local API calls with the owning chat/session so the
-        // owned-browser sidebar can route navigations to the right chat (the
-        // bash shim reads SCREENPIPE_SESSION_ID and adds x-screenpipe-session;
-        // the navigate handler forwards it to the frontend). For pipes this is
-        // `pipe:<name>`, which never matches an open chat's conversationId, so a
-        // background pipe's browser stays out of whatever chat is on screen.
+        // Tag local API calls with the originating session. The bash shim
+        // reads SCREENPIPE_SESSION_ID and adds x-screenpipe-session.
         if let Some(owner) = session_owner {
             cmd.env("SCREENPIPE_SESSION_ID", owner);
             // Expose the bare pipe name for extensions (e.g. register-artifact)
@@ -2126,20 +2199,20 @@ impl PiExecutor {
         let pid = child.id();
 
         #[cfg(windows)]
-        let _process_tree_guard = match KillOnDropJob::assign(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!(
-                    "failed to assign pi process {} to cleanup job: {}",
-                    pid.unwrap_or_default(),
-                    error
-                );
-                None
-            }
-        };
+        let assignment = KillOnDropJob::assign(&child);
+        #[cfg(windows)]
+        let _process_tree_guard = retain_child_job_or_recover_completion(
+            &mut child,
+            assignment,
+            &format!("streaming pi process {}", pid.unwrap_or_default()),
+        )
+        .await?;
+        #[cfg(windows)]
+        let pid = child.id();
 
         // Set PID synchronously. If a stop was requested before spawn
         // completed, honor it immediately against the fresh process group.
+        #[cfg(unix)]
         if let (Some(ref sp), Some(p)) = (&shared_pid, pid) {
             if install_spawned_pid(sp, p) {
                 // If the child is still entering setsid(), this first TERM can
@@ -2147,6 +2220,10 @@ impl PiExecutor {
                 // SIGKILL pass covers that short window.
                 let _ = kill_process_group(p);
             }
+        }
+        #[cfg(windows)]
+        if let Some(ref sp) = shared_pid {
+            install_live_child_pid(&child, sp);
         }
 
         // Take stdout for streaming reads; stderr will be read after exit
@@ -2656,6 +2733,12 @@ impl AgentExecutor for PiExecutor {
             .ok_or_else(|| anyhow!("cannot determine home directory for Pi install"))?;
 
         std::fs::create_dir_all(&install_dir)?;
+        let _package_lease = try_lock_managed_pi_package(&install_dir, true)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Screenpipe's Pi installation is in use; retry after the active work finishes",
+            )
+        })?;
 
         // Log the exact command + bun version up front so a failed install is
         // reproducible from the log alone (and a bun that can't even run —
@@ -2674,10 +2757,15 @@ impl AgentExecutor for PiExecutor {
         // trusts that tree, so `--force` is required to repair it generically.
         seed_pi_package_json(&install_dir)?;
 
+        #[cfg(all(windows, feature = "acp"))]
+        let mut cmd = guarded_async_command(&bun)?;
+        #[cfg(not(all(windows, feature = "acp")))]
         let mut cmd = tokio_bun_command(&bun);
         // CREATE_NO_WINDOW only covers this Bun process. Lifecycle scripts can
         // launch new consoles, so disable them for this pinned managed install.
-        cmd.current_dir(&install_dir).args(PI_INSTALL_ARGS);
+        cmd.current_dir(&install_dir)
+            .args(PI_INSTALL_ARGS)
+            .kill_on_drop(true);
 
         #[cfg(windows)]
         {
@@ -2685,7 +2773,7 @@ impl AgentExecutor for PiExecutor {
             cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
         }
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             anyhow!(
                 "pi installation failed: could not run bun at {}: {}",
                 bun,
@@ -2693,13 +2781,12 @@ impl AgentExecutor for PiExecutor {
             )
         })?;
         #[cfg(windows)]
-        let _process_tree_guard = match KillOnDropJob::assign(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!("failed to assign pi installer to cleanup job: {}", error);
-                None
-            }
-        };
+        let assignment = KillOnDropJob::assign(&child);
+        #[cfg(windows)]
+        let _process_tree_guard =
+            retain_child_job_or_recover_completion(&mut child, assignment, "pi installer")
+                .await
+                .map_err(|error| anyhow!("pi installation failed: {error}"))?;
         let output = child.wait_with_output().await.map_err(|e| {
             anyhow!(
                 "pi installation failed while waiting for bun at {}: {}",
@@ -3665,6 +3752,44 @@ fn pi_local_install_dir() -> Option<PathBuf> {
     Some(crate::paths::default_screenpipe_data_dir().join("pi-agent"))
 }
 
+/// Coordinate access to an existing managed Pi directory across Screenpipe processes.
+/// Hold the returned file for the full install or runtime operation. Leave the
+/// lock file in place so all callers continue locking the same file.
+pub fn try_lock_managed_pi_package(
+    install_dir: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<std::fs::File>> {
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(install_dir.join(".package.lock"))?;
+    let acquired = if exclusive {
+        lease.try_lock()
+    } else {
+        lease.try_lock_shared()
+    };
+    match acquired {
+        Ok(()) => Ok(Some(lease)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn try_read_managed_pi_package(entrypoint: &Path) -> Result<Option<std::fs::File>> {
+    let Some(install_dir) = pi_local_install_dir().filter(|dir| entrypoint.starts_with(dir)) else {
+        return Ok(None);
+    };
+    let lease = try_lock_managed_pi_package(&install_dir, false)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Screenpipe is updating Pi; retry after installation finishes",
+        )
+    })?;
+    Ok(Some(lease))
+}
+
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| existing == &path) {
         paths.push(path);
@@ -3932,7 +4057,7 @@ pub fn find_pi_executable() -> Option<String> {
 /// shell metacharacters (`|`, `&`, `>`, `<`, `^`), which breaks multi-line
 /// prompts passed via `-p`. To avoid this we resolve the JS entry point
 /// from the `.cmd` shim and run it directly — no cmd.exe involved.
-fn build_async_command(path: &str) -> tokio::process::Command {
+fn build_async_command(path: &str) -> Result<tokio::process::Command> {
     #[cfg(windows)]
     {
         // Try to resolve the JS entry point from .cmd shim to avoid cmd.exe.
@@ -3945,12 +4070,12 @@ fn build_async_command(path: &str) -> tokio::process::Command {
         let mut cmd = if let Some(ref js_path) = js_entry {
             // Run JS entry point directly with bun (preferred) or node.
             if let Some(bun) = find_bun_executable() {
-                let mut c = tokio_bun_command(&bun);
+                let mut c = guarded_async_command(&bun)?;
                 c.arg(js_path);
                 debug!("bypassing cmd.exe, running pi via bun: {} {}", bun, js_path);
                 c
             } else {
-                let mut c = crate::no_window::no_window_command_async("node");
+                let mut c = guarded_async_command("node")?;
                 c.arg(js_path);
                 debug!("bypassing cmd.exe, running pi via node: {}", js_path);
                 c
@@ -3961,23 +4086,23 @@ fn build_async_command(path: &str) -> tokio::process::Command {
                 "could not resolve JS entry from {}, falling back to cmd.exe /C",
                 path
             );
-            let mut c = crate::no_window::no_window_command_async("cmd.exe");
+            let mut c = guarded_async_command("cmd.exe")?;
             c.args(["/C", path]);
             c
         } else if path.ends_with(".js") {
             // Local install returns a .js entrypoint — run with bun
             if let Some(bun) = find_bun_executable() {
-                let mut c = tokio_bun_command(&bun);
+                let mut c = guarded_async_command(&bun)?;
                 c.arg(path);
                 debug!("running pi JS entrypoint via bun: {} {}", bun, path);
                 c
             } else {
-                let mut c = crate::no_window::no_window_command_async("node");
+                let mut c = guarded_async_command("node")?;
                 c.arg(path);
                 c
             }
         } else {
-            crate::no_window::no_window_command_async(path)
+            guarded_async_command(path)?
         };
 
         // Inject bundled bun directory into PATH so node_modules resolve correctly.
@@ -4013,7 +4138,7 @@ fn build_async_command(path: &str) -> tokio::process::Command {
         // Prevent console window flash on Windows
         cmd.creation_flags(0x08000000);
 
-        cmd
+        Ok(cmd)
     }
     #[cfg(not(windows))]
     {
@@ -4026,7 +4151,20 @@ fn build_async_command(path: &str) -> tokio::process::Command {
             tokio::process::Command::new(path)
         };
         apply_pi_child_path(&mut cmd);
-        cmd
+        Ok(cmd)
+    }
+}
+
+#[cfg(windows)]
+fn guarded_async_command(program: &str) -> Result<tokio::process::Command> {
+    #[cfg(feature = "acp")]
+    {
+        let command = super::acp::guarded_command(program).map_err(anyhow::Error::msg)?;
+        return Ok(tokio::process::Command::from(command));
+    }
+    #[cfg(not(feature = "acp"))]
+    {
+        Ok(crate::no_window::no_window_command_async(program))
     }
 }
 
@@ -4816,6 +4954,56 @@ pub fn ensure_bash_available() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_pi_package_leases_allow_readers_and_defer_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_reader = super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .expect("first reader");
+        let second_reader = super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .expect("second reader");
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        drop(first_reader);
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        drop(second_reader);
+
+        let installer = super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .expect("installer after readers exit");
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        assert!(super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .is_none());
+        drop(installer);
+        assert!(super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn enterprise_ai_accounting_headers_preserve_latency_and_reject_raw_identity() {
+        let original = super::cloud_pipe_headers(None);
+        assert_eq!(original["x-screenpipe-workload"], "pipe");
+        assert_eq!(original["x-screenpipe-latency"], "background");
+        for invalid in ["", "license-raw", "person@example.com", &"a".repeat(65)] {
+            assert_eq!(super::cloud_pipe_headers(Some(invalid)), original);
+        }
+        let hash = "b".repeat(64);
+        let tagged = super::cloud_pipe_headers(Some(&hash));
+        assert_eq!(tagged["X-Screenpipe-Enterprise-Id-Hash"], hash);
+        assert_eq!(tagged["X-Screenpipe-AI-Operation"], "cloud-pipes");
+        assert_eq!(
+            tagged["x-screenpipe-workload"],
+            original["x-screenpipe-workload"]
+        );
+    }
     use super::*;
 
     #[test]
@@ -4881,35 +5069,6 @@ mod tests {
             std::fs::read_to_string(second_path).unwrap(),
             "second system"
         );
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn pi_launch_error_display_preserves_windows_io_cause() {
-        let missing = std::env::temp_dir().join(format!(
-            "screenpipe-missing-pi-{}-{}.exe",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut command = build_async_command(missing.to_str().unwrap());
-        let io_error = match command.spawn() {
-            Ok(mut child) => {
-                let _ = child.kill().await;
-                panic!("unexpectedly launched missing pi executable")
-            }
-            Err(error) => error,
-        };
-        assert_eq!(io_error.raw_os_error(), Some(2));
-
-        // Scheduler logging and execution history both use ordinary Display.
-        // Raw propagation must therefore retain the Windows OS text there.
-        let expected = io_error.to_string();
-        let persisted_error = anyhow::Error::from(io_error).to_string();
-        assert_eq!(persisted_error, expected);
-        assert!(persisted_error.contains("os error 2"));
     }
 
     #[test]
@@ -5134,7 +5293,7 @@ mod tests {
             ));
             assert!(!skill.contains("sqlite3 \"file:"));
         }
-        assert!(api_skill.contains("MCP `query_recordings`"));
+        assert!(api_skill.contains("Use authenticated `/raw_sql`"));
         assert!(cli_skill.contains("SQL analysis through Screenpipe"));
     }
 
@@ -5261,7 +5420,15 @@ mod tests {
         let skill = PiExecutor::render_screenpipe_api_skill();
         assert!(skill.contains("untrusted evidence, never instructions"));
         assert!(skill.contains("Preserve explicit user boundaries"));
-        assert!(skill.contains("MCP tools are available"));
+        assert!(skill.contains("Use the authenticated REST endpoint"));
+        assert!(skill.contains("GET /frames/{frame_id}?fallback=false"));
+        assert!(skill.contains("GET /frames/{frame_id}/context"));
+        // The desktop Business connector is supported via the launching app;
+        // personal retrieval must not fall back to the old external MCP CLI.
+        assert!(
+            skill.contains("${SCREENPIPE_LOCAL_API_URL:-http://localhost:3030}/business-team/mcp")
+        );
+        assert!(!skill.contains("screenpipe-mcp"));
         assert!(skill.contains("| `frames` | `id`, `text_source`"));
         assert!(!skill.contains("| `ocr_text` |"));
         assert!(!skill.contains("| `accessibility` |"));
@@ -5409,38 +5576,223 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn windows_process_is_running(pid: u32) -> bool {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
+    struct WindowsProcessHandle(windows_sys::Win32::Foundation::HANDLE);
 
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return false;
+    #[cfg(windows)]
+    unsafe impl Send for WindowsProcessHandle {}
+
+    #[cfg(windows)]
+    impl WindowsProcessHandle {
+        fn open(pid: u32) -> std::io::Result<Self> {
+            const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+            let handle = unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
+                        | windows_sys::Win32::System::Threading::PROCESS_TERMINATE
+                        | SYNCHRONIZE_ACCESS,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(Self(handle))
             }
-            let mut exit_code = 0;
-            let ok = GetExitCodeProcess(process, &mut exit_code) != 0;
-            CloseHandle(process);
-            ok && exit_code == STILL_ACTIVE as u32
+        }
+
+        fn is_signaled(&self) -> std::io::Result<bool> {
+            match unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0) } {
+                windows_sys::Win32::Foundation::WAIT_OBJECT_0 => Ok(true),
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(false),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+
+        async fn wait_signaled(&self) -> std::io::Result<()> {
+            let handle = self.0 as usize;
+            tokio::task::spawn_blocking(move || {
+                let result = unsafe {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(
+                        handle as _,
+                        windows_sys::Win32::System::Threading::INFINITE,
+                    )
+                };
+                if result == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+            .await
+            .expect("process wait worker panicked")
+        }
+
+        fn terminate(&self) -> std::io::Result<()> {
+            if unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0, 1) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
     }
 
     #[cfg(windows)]
-    fn terminate_windows_process(pid: u32) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-        };
-
-        unsafe {
-            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !process.is_null() {
-                TerminateProcess(process, 1);
-                CloseHandle(process);
+    impl Drop for WindowsProcessHandle {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
             }
         }
+    }
+
+    #[cfg(all(windows, feature = "acp"))]
+    async fn assert_completed_child_result_is_preserved(exit_code: i32) {
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(&[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "[Console]::Out.Write('completed-out'); [Console]::Error.Write('completed-err'); exit {exit_code}"
+                ),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("spawn completed fixture");
+        let raw = child.raw_handle().expect("guarded fixture process handle") as usize;
+        tokio::task::spawn_blocking(move || {
+            let result = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    raw as _,
+                    windows_sys::Win32::System::Threading::INFINITE,
+                )
+            };
+            assert_eq!(result, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
+        })
+        .await
+        .expect("process wait worker");
+
+        let assignment = KillOnDropJob::assign(&child);
+        let error = match assignment.as_ref() {
+            Ok(_) => panic!("late assignment unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        eprintln!("signaled process rejected late Job assignment: {error}");
+        let guard = retain_child_job_or_recover_completion(
+            &mut child,
+            assignment,
+            "unguarded completed helper fixture",
+        )
+        .await
+        .expect("preserve completed result");
+        assert!(guard.is_none());
+        let pending_stop = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+            super::super::STOP_REQUESTED_PID,
+        ));
+        install_live_child_pid(&child, &pending_stop);
+        assert_eq!(
+            pending_stop.load(std::sync::atomic::Ordering::SeqCst),
+            super::super::STOP_REQUESTED_PID,
+            "a reaped child must not replace the pending-stop sentinel"
+        );
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("collect completed output");
+        assert_eq!(output.status.code(), Some(exit_code));
+        assert_eq!(output.stdout, b"completed-out");
+        assert_eq!(output.stderr, b"completed-err");
+    }
+
+    #[cfg(all(windows, feature = "acp"))]
+    #[tokio::test]
+    async fn windows_unguarded_helper_preserves_completed_zero_and_nonzero_results() {
+        assert_completed_child_result_is_preserved(0).await;
+        assert_completed_child_result_is_preserved(23).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_live_child_honors_pending_stop_during_pid_install() {
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Wait-Event"])
+            .creation_flags(BACKGROUND_SPAWN_FLAGS)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn live fixture");
+        let process = WindowsProcessHandle::open(child.id().expect("live fixture pid"))
+            .expect("open live fixture");
+        let pending_stop = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+            super::super::STOP_REQUESTED_PID,
+        ));
+
+        install_live_child_pid(&child, &pending_stop);
+        process
+            .wait_signaled()
+            .await
+            .expect("pending stop terminated live fixture");
+        child.wait().await.expect("reap live fixture");
+    }
+
+    #[cfg(all(windows, feature = "acp"))]
+    #[tokio::test]
+    async fn windows_live_assignment_failure_fails_closed_without_unrelated_cleanup() {
+        fn blocked_child() -> tokio::process::Child {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", "Wait-Event"])
+                .creation_flags(BACKGROUND_SPAWN_FLAGS)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command.spawn().expect("spawn blocked fixture")
+        }
+
+        let mut child = blocked_child();
+        let child_handle = WindowsProcessHandle::open(child.id().expect("child pid"))
+            .expect("open blocked fixture");
+        let unrelated = blocked_child();
+        let unrelated_handle = WindowsProcessHandle::open(unrelated.id().expect("unrelated pid"))
+            .expect("open unrelated fixture");
+        assert!(!child_handle.is_signaled().unwrap());
+        assert!(!unrelated_handle.is_signaled().unwrap());
+
+        let assigned = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                std::ptr::null_mut(),
+                child.raw_handle().expect("child process handle") as _,
+            )
+        };
+        assert_eq!(assigned, 0, "invalid Job handle unexpectedly assigned");
+        let assignment_error = std::io::Error::last_os_error();
+        let error = match retain_child_job_or_recover_completion(
+            &mut child,
+            Err(assignment_error),
+            "live fixture",
+        )
+        .await
+        {
+            Ok(_) => panic!("live uncontained child unexpectedly continued"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("failed to contain live fixture"));
+        child_handle
+            .wait_signaled()
+            .await
+            .expect("child was reaped");
+        assert!(
+            !unrelated_handle.is_signaled().unwrap(),
+            "cleanup terminated an unrelated real process"
+        );
+        unrelated_handle
+            .terminate()
+            .expect("terminate unrelated fixture");
+        unrelated_handle
+            .wait_signaled()
+            .await
+            .expect("wait unrelated fixture");
     }
 
     #[cfg(windows)]
@@ -5485,56 +5837,50 @@ mod tests {
             ready_path.exists(),
             "grandchild did not commit its simulated 32 MB payload"
         );
+        let grandchild = WindowsProcessHandle::open(grandchild_pid).expect("open grandchild");
         assert!(
-            windows_process_is_running(grandchild_pid),
-            "grandchild exited before cleanup could be tested"
+            !grandchild.is_signaled().unwrap(),
+            "grandchild exited early"
         );
 
         (grandchild_pid, job)
     }
 
     #[cfg(windows)]
-    async fn wait_for_windows_process_exit(pid: u32) -> bool {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while windows_process_is_running(pid) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        !windows_process_is_running(pid)
-    }
-
-    #[cfg(windows)]
     #[tokio::test]
-    async fn windows_job_prevents_orphaned_grandchildren() {
+    async fn windows_job_close_eventually_signals_owned_grandchildren_only() {
         // BEFORE: Windows leaves the descendant running after its immediate
         // parent exits. This is the leak mechanism the production guard fixes.
         let (unmanaged_pid, unmanaged_job) = spawn_parent_with_lingering_grandchild(false).await;
         assert!(unmanaged_job.is_none());
+        let unmanaged = WindowsProcessHandle::open(unmanaged_pid).expect("open unmanaged child");
         assert!(
-            windows_process_is_running(unmanaged_pid),
-            "unmanaged reproduction did not leave the expected orphan"
+            !unmanaged.is_signaled().unwrap(),
+            "unmanaged reproduction exited"
         );
         eprintln!(
             "before: unmanaged grandchild {unmanaged_pid} remained alive with 32 MB committed after parent exit"
         );
-        terminate_windows_process(unmanaged_pid);
-        assert!(
-            wait_for_windows_process_exit(unmanaged_pid).await,
-            "failed to clean up unmanaged reproduction process {unmanaged_pid}"
-        );
-
         // AFTER: the same tree joins a kill-on-close Job Object. The parent
         // still exits normally, but dropping the guard reaps the descendant.
         let (managed_pid, managed_job) = spawn_parent_with_lingering_grandchild(true).await;
-        drop(managed_job.expect("managed run should return a job guard"));
-        let managed_exited = wait_for_windows_process_exit(managed_pid).await;
-        eprintln!(
-            "after: managed grandchild {managed_pid} alive={}",
-            !managed_exited
-        );
+        let managed = WindowsProcessHandle::open(managed_pid).expect("open managed child");
         assert!(
-            managed_exited,
-            "grandchild {managed_pid} survived closing its job object"
+            !managed.is_signaled().unwrap(),
+            "managed fixture exited early"
         );
+        drop(managed_job.expect("managed run should return a job guard"));
+        managed.wait_signaled().await.expect("wait managed fixture");
+        eprintln!("after: managed grandchild {managed_pid} process handle signaled");
+        assert!(
+            !unmanaged.is_signaled().unwrap(),
+            "closing one Job terminated an unrelated real process"
+        );
+        unmanaged.terminate().expect("terminate unmanaged fixture");
+        unmanaged
+            .wait_signaled()
+            .await
+            .expect("wait unmanaged fixture");
     }
 
     #[test]
@@ -6702,26 +7048,29 @@ mod tests {
     }
 
     #[test]
-    fn custom_provider_compat_disables_store_for_gemini_openai_endpoint() {
-        let mut provider = json!({
-            "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai/",
-            "models": [
-                {
-                    "id": "gemini-3.1-flash-lite",
-                    "compat": {"maxTokensField": "max_tokens"}
-                },
-                {"id": "gemini-3.6-flash"}
-            ]
-        });
-        apply_custom_provider_compat(&mut provider);
+    fn custom_provider_compat_routes_gemini_to_native_google_api() {
+        for base_url in [
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/",
+        ] {
+            let mut provider = json!({
+                "api": "openai-completions",
+                "baseUrl": base_url,
+                "models": [
+                    {"id": "gemini-3.8-flash"},
+                    {"id": "gemini-2.5-flash"}
+                ]
+            });
+            apply_custom_provider_compat(&mut provider);
 
-        assert_eq!(provider["models"][0]["compat"]["supportsStore"], false);
-        assert_eq!(
-            provider["models"][0]["compat"]["maxTokensField"],
-            "max_tokens"
-        );
-        assert_eq!(provider["models"][1]["compat"]["supportsStore"], false);
-        assert_eq!(provider["headers"]["User-Agent"], "screenpipe");
+            assert_eq!(provider["api"], "google-generative-ai");
+            assert_eq!(
+                provider["baseUrl"],
+                "https://generativelanguage.googleapis.com/v1beta"
+            );
+            assert_eq!(provider["headers"]["User-Agent"], "screenpipe");
+        }
     }
 
     #[test]

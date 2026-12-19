@@ -29,7 +29,6 @@ use anyhow::Result;
 use chrono::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
-use screenpipe_core::pii_removal::remove_pii;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -445,7 +444,7 @@ fn run_evdev_monitor(
         if buf.should_flush() {
             if let Some(s) = buf.flush() {
                 let text = if config.apply_pii_removal {
-                    remove_pii(&s)
+                    config.pii_removal_scope.redact(&s)
                 } else {
                     s
                 };
@@ -460,7 +459,7 @@ fn run_evdev_monitor(
         let mut buf = text_buf.lock();
         if let Some(s) = buf.flush() {
             let text = if config.apply_pii_removal {
-                remove_pii(&s)
+                config.pii_removal_scope.redact(&s)
             } else {
                 s
             };
@@ -580,7 +579,7 @@ fn monitor_keyboards(
                                         get_clipboard().map(|s| {
                                             let truncated = truncate(&s, 1000);
                                             if apply_pii {
-                                                remove_pii(&truncated)
+                                                config.pii_removal_scope.redact(&truncated)
                                             } else {
                                                 truncated
                                             }
@@ -617,7 +616,7 @@ fn monitor_keyboards(
                                         get_clipboard().map(|s| {
                                             let truncated = truncate(&s, 1000);
                                             if apply_pii {
-                                                remove_pii(&truncated)
+                                                config.pii_removal_scope.redact(&truncated)
                                             } else {
                                                 truncated
                                             }
@@ -648,7 +647,7 @@ fn monitor_keyboards(
                                     get_clipboard().map(|s| {
                                         let truncated = truncate(&s, 1000);
                                         if config.apply_pii_removal {
-                                            remove_pii(&truncated)
+                                            config.pii_removal_scope.redact(&truncated)
                                         } else {
                                             truncated
                                         }
@@ -1242,12 +1241,53 @@ fn command_output_with_timeout(command: &str, args: &[&str], timeout: Duration) 
     }
 }
 
-/// Get process name from PID by reading /proc/<pid>/comm.
+const PROCESS_NAME_CACHE_TTL: Duration = Duration::from_secs(60);
+const PROCESS_NAME_CACHE_MAX_ENTRIES: usize = 200;
+
+/// Cached PID→process name mapping with TTL to avoid reading `/proc/<pid>/comm` on every walk.
+static PROCESS_NAME_CACHE: OnceLock<Mutex<std::collections::HashMap<u32, (String, Instant)>>> =
+    OnceLock::new();
+
+fn process_name_cache() -> &'static Mutex<std::collections::HashMap<u32, (String, Instant)>> {
+    PROCESS_NAME_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn get_process_name_cached_with<F>(
+    cache: &Mutex<std::collections::HashMap<u32, (String, Instant)>>,
+    pid: u32,
+    now: Instant,
+    lookup: F,
+) -> Option<String>
+where
+    F: FnOnce(u32) -> Option<String>,
+{
+    {
+        let guard = cache.lock();
+        if let Some((name, cached_at)) = guard.get(&pid) {
+            if now.duration_since(*cached_at) < PROCESS_NAME_CACHE_TTL {
+                return Some(name.clone());
+            }
+        }
+    }
+    let name = lookup(pid)?;
+    {
+        let mut guard = cache.lock();
+        if guard.len() > PROCESS_NAME_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(pid, (name.clone(), now));
+    }
+    Some(name)
+}
+
+/// Get process name from PID by reading /proc/<pid>/comm (cached with 60s TTL).
 pub fn get_process_name(pid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{}/comm", pid))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    get_process_name_cached_with(process_name_cache(), pid, Instant::now(), |pid| {
+        std::fs::read_to_string(format!("/proc/{}/comm", pid))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
 }
 
 // ============================================================================
@@ -1594,6 +1634,41 @@ mod tests {
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 8), "hello...");
+    }
+
+    #[test]
+    fn test_process_name_cache_ttl_and_bound() {
+        let cache = Mutex::new(std::collections::HashMap::new());
+        let start = Instant::now();
+        let mut calls = 0usize;
+
+        let first = get_process_name_cached_with(&cache, 42, start, |_| {
+            calls += 1;
+            Some("obsidian".into())
+        });
+        assert_eq!(first.as_deref(), Some("obsidian"));
+        assert_eq!(calls, 1);
+
+        let cached =
+            get_process_name_cached_with(&cache, 42, start + Duration::from_secs(30), |_| {
+                calls += 1;
+                Some("changed".into())
+            });
+        assert_eq!(cached.as_deref(), Some("obsidian"));
+        assert_eq!(calls, 1);
+
+        let expired =
+            get_process_name_cached_with(&cache, 42, start + Duration::from_secs(61), |_| {
+                calls += 1;
+                Some("restarted".into())
+            });
+        assert_eq!(expired.as_deref(), Some("restarted"));
+        assert_eq!(calls, 2);
+
+        for pid in 1..=(PROCESS_NAME_CACHE_MAX_ENTRIES as u32 + 2) {
+            let _ = get_process_name_cached_with(&cache, pid, start, |p| Some(format!("proc-{p}")));
+        }
+        assert!(cache.lock().len() <= PROCESS_NAME_CACHE_MAX_ENTRIES + 1);
     }
 
     #[test]

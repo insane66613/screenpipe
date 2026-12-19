@@ -761,6 +761,26 @@ fn classify_activity_run_event(event: &Value, empty_completion_retries: u8) -> A
     }
 }
 
+fn activity_completion_event(
+    event: Value,
+    is_acp: bool,
+    pending_pi_end: &mut Option<Value>,
+) -> Option<Value> {
+    if is_acp {
+        return Some(event);
+    }
+    match event.get("type").and_then(Value::as_str) {
+        // Pi can continue after agent_end and rejects new prompts until it settles.
+        // Keep the latest end event because agent_settled carries no messages.
+        Some("agent_end") => {
+            *pending_pi_end = Some(event);
+            None
+        }
+        Some("agent_settled") => pending_pi_end.take(),
+        _ => Some(event),
+    }
+}
+
 fn generation_prompt(start: DateTime<Utc>, end: DateTime<Utc>, minimum_entries: usize) -> String {
     format!(
         r#"Build a concise activity timeline for the exact boundary below.
@@ -1109,9 +1129,33 @@ pub(crate) async fn run_background_pi(
     selected_preset_key: Option<&str>,
     task_system_prompt: &str,
 ) -> Result<String, String> {
+    run_background_pi_after_start(
+        app,
+        session_prefix,
+        project_directory_name,
+        async { Ok(Some(prompt)) },
+        timeout,
+        selected_preset_key,
+        task_system_prompt,
+    )
+    .await?
+    .ok_or_else(|| "Activity generation has no prompt".to_string())
+}
+
+/// Wait for the selected runtime to start before gathering expensive prompt
+/// evidence. A caller with no evidence can close the session without a turn.
+pub(crate) async fn run_background_pi_after_start(
+    app: &AppHandle,
+    session_prefix: &str,
+    project_directory_name: &str,
+    prompt: impl std::future::Future<Output = Result<Option<String>, String>>,
+    timeout: Option<std::time::Duration>,
+    selected_preset_key: Option<&str>,
+    task_system_prompt: &str,
+) -> Result<Option<String>, String> {
     let settings = SettingsStore::get(app)?.ok_or("Settings are not available")?;
     let (config, token) = provider_config(&settings, selected_preset_key, task_system_prompt)?;
-    run_background_pi_with_config(
+    run_background_pi_with_config_after_start(
         app,
         session_prefix,
         project_directory_name,
@@ -1135,6 +1179,38 @@ pub(crate) async fn run_background_pi_with_config(
     config: PiProviderConfig,
     token: Option<String>,
 ) -> Result<String, String> {
+    run_background_pi_with_config_after_start(
+        app,
+        session_prefix,
+        project_directory_name,
+        async { Ok(Some(prompt)) },
+        timeout,
+        config,
+        token,
+    )
+    .await?
+    .ok_or_else(|| "Activity generation has no prompt".to_string())
+}
+
+async fn after_background_pi_starts<T>(
+    start: impl std::future::Future<Output = Result<bool, String>>,
+    run: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if !start.await? {
+        return Err("AI did not start".to_string());
+    }
+    run.await
+}
+
+async fn run_background_pi_with_config_after_start(
+    app: &AppHandle,
+    session_prefix: &str,
+    project_directory_name: &str,
+    prompt: impl std::future::Future<Output = Result<Option<String>, String>>,
+    timeout: Option<std::time::Duration>,
+    config: PiProviderConfig,
+    token: Option<String>,
+) -> Result<Option<String>, String> {
     let is_agent = config.backend.is_some();
     let session_id = format!("__title:{session_prefix}-{}", uuid::Uuid::new_v4());
     let project_dir = screenpipe_core::paths::default_screenpipe_data_dir()
@@ -1143,7 +1219,7 @@ pub(crate) async fn run_background_pi_with_config(
         .to_string();
     let state = app.state::<PiState>();
     let mut events = pi::subscribe_internal_agent_events();
-    let started = pi::pi_start_inner(
+    let start = pi::pi_start_inner(
         app.clone(),
         state.inner(),
         &session_id,
@@ -1151,24 +1227,31 @@ pub(crate) async fn run_background_pi_with_config(
         token,
         Some(config),
         None,
-    )
-    .await
-    .map_err(|error| agent_failure(is_agent, error))?;
-    if !started.running {
-        return Err("AI did not start".to_string());
-    }
-    let prompt_result =
-        pi::pi_prompt_inner(app, state.inner(), &session_id, prompt, None, None).await;
-    if let Err(error) = prompt_result {
-        let mut pool = state.0.lock().await;
-        if let Some(manager) = pool.sessions.get_mut(&session_id) {
-            manager.stop().await;
+    );
+    let start = async {
+        start
+            .await
+            .map(|info| info.running)
+            .map_err(|error| agent_failure(is_agent, error))
+    };
+    let prompt = match after_background_pi_starts(start, prompt).await {
+        Ok(Some(prompt)) => prompt,
+        result => {
+            stop_background_pi(state.inner(), &session_id).await;
+            return result;
         }
+    };
+
+    if let Err(error) =
+        pi::pi_prompt_inner(app, state.inner(), &session_id, prompt, None, None).await
+    {
+        stop_background_pi(state.inner(), &session_id).await;
         return Err(agent_failure(is_agent, error));
     }
 
     let wait_for_result = async {
         let mut empty_completion_retries = 0;
+        let mut pending_pi_end = None;
         loop {
             let envelope = match events.recv().await {
                 Ok(envelope) => envelope,
@@ -1178,7 +1261,12 @@ pub(crate) async fn run_background_pi_with_config(
             if envelope.session_id != session_id {
                 continue;
             }
-            match classify_activity_run_event(&envelope.event, empty_completion_retries) {
+            let Some(event) =
+                activity_completion_event(envelope.event, is_agent, &mut pending_pi_end)
+            else {
+                continue;
+            };
+            match classify_activity_run_event(&event, empty_completion_retries) {
                 ActivityRunEvent::Complete(text) => return Ok(text),
                 ActivityRunEvent::RetryEmptyCompletion => {
                     empty_completion_retries += 1;
@@ -1206,11 +1294,15 @@ pub(crate) async fn run_background_pi_with_config(
         None => Ok(wait_for_result.await),
     };
 
-    let mut pool = state.0.lock().await;
-    if let Some(manager) = pool.sessions.get_mut(&session_id) {
+    stop_background_pi(state.inner(), &session_id).await;
+    result?.map(Some)
+}
+
+async fn stop_background_pi(state: &PiState, session_id: &str) {
+    let manager = state.0.lock().await.sessions.remove(session_id);
+    if let Some(mut manager) = manager {
         manager.stop().await;
     }
-    result?
 }
 
 async fn run_pi(app: &AppHandle, session_prefix: &str, prompt: String) -> Result<String, String> {
@@ -2005,6 +2097,28 @@ pub fn start(app: AppHandle) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn first_run_summary_waits_for_runtime_before_reading_evidence() {
+        let reads = std::cell::Cell::new(0);
+        for start in [Err("missing Pi entrypoint".to_string()), Ok(false)] {
+            let result = after_background_pi_starts(async { start }, async {
+                reads.set(reads.get() + 1);
+                Ok(Some("prepared prompt"))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(reads.get(), 0);
+        }
+
+        let result = after_background_pi_starts(async { Ok(true) }, async {
+            reads.set(reads.get() + 1);
+            Ok(Some("prepared prompt"))
+        })
+        .await;
+        assert_eq!(result, Ok(Some("prepared prompt")));
+        assert_eq!(reads.get(), 1);
+    }
+
     #[test]
     fn allowance_context_ignores_token_refresh_but_detects_provider_and_plan_changes() {
         let mut settings = SettingsStore::default();
@@ -2077,6 +2191,54 @@ mod tests {
             parse_time("2026-08-23T17:00:00Z").unwrap()
         );
         assert_eq!(automatic_generation_start(stale, now, 24 * 60 + 1), stale);
+    }
+
+    #[test]
+    fn native_pi_waits_until_settled_before_retrying_empty_activity_output() {
+        let mut pending = None;
+        let empty = json!({ "type": "agent_end", "messages": [] });
+        assert_eq!(activity_completion_event(empty, false, &mut pending), None);
+
+        let settled = json!({ "type": "agent_settled" });
+        let completed = activity_completion_event(settled.clone(), false, &mut pending).unwrap();
+        assert_eq!(
+            classify_activity_run_event(&completed, 0),
+            ActivityRunEvent::RetryEmptyCompletion
+        );
+        assert_eq!(
+            activity_completion_event(settled, false, &mut pending),
+            None
+        );
+    }
+
+    #[test]
+    fn native_pi_uses_the_final_end_after_a_continuation() {
+        let mut pending = None;
+        let empty = json!({ "type": "agent_end", "messages": [] });
+        let final_end = json!({
+            "type": "agent_end",
+            "messages": [{"role": "assistant", "content": "{\"entries\":[]}"}]
+        });
+        assert_eq!(activity_completion_event(empty, false, &mut pending), None);
+        assert_eq!(
+            activity_completion_event(final_end.clone(), false, &mut pending),
+            None
+        );
+        assert_eq!(
+            activity_completion_event(json!({ "type": "agent_settled" }), false, &mut pending),
+            Some(final_end)
+        );
+    }
+
+    #[test]
+    fn acp_completes_on_agent_end_without_a_settled_event() {
+        let mut pending = None;
+        let end = json!({ "type": "agent_end", "messages": [] });
+        assert_eq!(
+            activity_completion_event(end.clone(), true, &mut pending),
+            Some(end)
+        );
+        assert_eq!(pending, None);
     }
 
     #[test]

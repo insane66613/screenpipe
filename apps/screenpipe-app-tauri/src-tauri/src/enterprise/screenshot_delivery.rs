@@ -5,10 +5,20 @@
 //! Independent draining of the server-owned screenshot queue. A scheduling
 //! turn never limits accepted work; only durable server acknowledgements count.
 use super::*;
+use futures::future::{maybe_done, BoxFuture, FutureExt, MaybeDone};
+use redb::{Database, ReadableDatabase, TableDefinition, TableError};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::pin::Pin;
 
-pub(super) const LOG_NAME: &str = "enterprise-screenshot-delivery.log";
+const LOG_NAME: &str = "enterprise-screenshot-delivery.log";
+const STATE_DB: &str = "enterprise-screenshot-delivery.redb";
+const CAPTURE_PAUSED: &str = "capture_paused";
+const DELIVERY: TableDefinition<(), &[u8]> = TableDefinition::new("delivery");
+// Opening redb acquires an exclusive file lock. Serialize short state accesses
+// in this process so delivery, reporting, and log collection can share it.
+static STATE_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Round {
     after: i64,
@@ -47,6 +57,8 @@ struct State {
     phase: String,
     rounds: [Round; 3],
     #[serde(default)]
+    page_after: [i64; 3],
+    #[serde(default)]
     retry_at: BTreeMap<i64, i64>,
     uploaded: usize,
     unavailable: usize,
@@ -65,19 +77,62 @@ fn scope(cfg: &EnterpriseSyncConfig) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn path(cfg: &EnterpriseSyncConfig) -> PathBuf {
-    cfg.cursor_path.with_file_name(LOG_NAME)
+
+fn state_dir(cfg: &EnterpriseSyncConfig) -> Result<&Path, String> {
+    cfg.cursor_path
+        .parent()
+        .ok_or_else(|| "screenshot state directory missing".into())
 }
-fn load(cfg: &EnterpriseSyncConfig, source: &str) -> Result<State, String> {
-    let state = match std::fs::symlink_metadata(path(cfg)) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            serde_json::from_slice::<State>(&std::fs::read(path(cfg)).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?
+
+fn owned_file(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(format!("invalid screenshot state file: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("inspect screenshot state file: {error}")),
+    }
+}
+
+fn read_state(dir: &Path) -> Result<Option<State>, String> {
+    let _access = STATE_ACCESS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let path = dir.join(STATE_DB);
+    if owned_file(&path)? {
+        let db =
+            Database::create(path).map_err(|error| format!("open screenshot state: {error}"))?;
+        let read = db
+            .begin_read()
+            .map_err(|error| format!("begin screenshot state read: {error}"))?;
+        match read.open_table(DELIVERY) {
+            Ok(table) => {
+                let snapshot = table
+                    .get(())
+                    .map_err(|error| format!("read screenshot state: {error}"))?
+                    .ok_or("missing committed screenshot state")?;
+                return serde_json::from_slice(snapshot.value())
+                    .map(Some)
+                    .map_err(|error| format!("decode screenshot state: {error}"));
+            }
+            Err(TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(format!("open screenshot state table: {error}")),
         }
-        Ok(_) => return Err("screenshot diagnostic is not an owned regular file".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-        Err(e) => return Err(e.to_string()),
-    };
+    }
+
+    // Keep the legacy file available until the first committed SQLite snapshot.
+    let legacy = dir.join(LOG_NAME);
+    if owned_file(&legacy)? {
+        let bytes = std::fs::read(legacy)
+            .map_err(|error| format!("read legacy screenshot state: {error}"))?;
+        return serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("decode legacy screenshot state: {error}"));
+    }
+    Ok(None)
+}
+
+fn load(cfg: &EnterpriseSyncConfig, source: &str) -> Result<State, String> {
+    let state = read_state(state_dir(cfg)?)?.unwrap_or_default();
     Ok(
         if state.scope == scope(cfg) && (source.is_empty() || state.source_id == source) {
             state
@@ -90,19 +145,50 @@ fn load(cfg: &EnterpriseSyncConfig, source: &str) -> Result<State, String> {
         },
     )
 }
+
 fn save(cfg: &EnterpriseSyncConfig, state: &State) -> Result<(), String> {
-    use std::io::Write;
-    let target = path(cfg);
-    let parent = target
-        .parent()
-        .ok_or("screenshot diagnostic directory missing")?;
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut file, state).map_err(|e| e.to_string())?;
-    file.write_all(b"\n").map_err(|e| e.to_string())?;
-    file.as_file().sync_all().map_err(|e| e.to_string())?;
-    file.persist(target).map_err(|e| e.to_string())?;
-    Ok(())
+    let dir = state_dir(cfg)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("create screenshot state directory: {error}"))?;
+    let snapshot =
+        serde_json::to_vec(state).map_err(|error| format!("encode screenshot state: {error}"))?;
+    let _access = STATE_ACCESS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let path = dir.join(STATE_DB);
+    owned_file(&path)?;
+    // Atomic commits use copy-on-write pages inside the same stable file.
+    let db = Database::create(path).map_err(|error| format!("open screenshot state: {error}"))?;
+    let transaction = db
+        .begin_write()
+        .map_err(|error| format!("begin screenshot state commit: {error}"))?;
+    {
+        let mut table = transaction
+            .open_table(DELIVERY)
+            .map_err(|error| format!("open screenshot state table: {error}"))?;
+        table
+            .insert((), snapshot.as_slice())
+            .map_err(|error| format!("write screenshot state: {error}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit screenshot state: {error}"))
+}
+
+pub(crate) fn support_diagnostic(dir: &Path) -> Result<Option<String>, String> {
+    let Some(state) = read_state(dir)? else {
+        return Ok(None);
+    };
+    let Some(error) = state.error else {
+        return Ok(None);
+    };
+    // Export the failure, not the database or internal retry state.
+    serde_json::to_string(&serde_json::json!({
+        "phase": state.phase,
+        "error": error,
+    }))
+    .map(Some)
+    .map_err(|error| format!("encode screenshot support diagnostic: {error}"))
 }
 async fn fail(
     cfg: &EnterpriseSyncConfig,
@@ -142,9 +228,28 @@ struct Pending {
     #[serde(default)]
     disabled: bool,
     queues: Option<Queues>,
+    page: Option<QueuePage>,
+}
+#[derive(Deserialize)]
+struct QueuePage {
+    frame_ids: Vec<i64>,
+    next_after: [i64; 3],
+    pending_count: usize,
+    recovery_id: Option<i64>,
+    live_id: Option<i64>,
 }
 fn select(state: &mut State, pending: Pending, budget: usize) -> Vec<i64> {
     let now = chrono::Utc::now().timestamp_millis();
+    if let Some(page) = pending.page {
+        state.page_after = page.next_after;
+        state.retry_at.retain(|_, deadline| *deadline > now);
+        return page
+            .frame_ids
+            .into_iter()
+            .filter(|id| *id > 0 && !state.retry_at.contains_key(id))
+            .take(budget)
+            .collect();
+    }
     let Some(queues) = pending.queues else {
         // Older servers encode priority in the existing list order.
         let queued: BTreeSet<_> = pending.frame_ids.iter().copied().collect();
@@ -194,6 +299,121 @@ fn select(state: &mut State, pending: Pending, budget: usize) -> Vec<i64> {
     }
     selected
 }
+// The server owns pending work; retry times stay local. Follow strictly
+// ordered keysets only when a deadline masks a priority or an entire page.
+// A failed continuation must not commit the tentative lane cursors.
+async fn list_ready(
+    cfg: &EnterpriseSyncConfig,
+    http: &reqwest::Client,
+    base: &str,
+    state: &mut State,
+    size: usize,
+) -> Result<Option<Vec<i64>>, String> {
+    let [recovery, history, live] = state.page_after;
+    let url = format!("{base}/api/enterprise/frame-requests");
+    let fetch = |seek: Option<(&'static str, i64)>| {
+        let mut request = http
+            .get(&url)
+            .query(&[
+                ("page", "1"),
+                ("size", &size.to_string()),
+                ("after", &format!("{recovery},{history},{live}")),
+            ])
+            .header("X-License-Key", &cfg.license_key)
+            .header("X-Device-Id", &cfg.device_id)
+            .header("X-Screenpipe-Frame-Queues", "lanes-v1");
+        if let Some((lane, cursor)) = seek {
+            request = request.query(&[("seek", lane), ("cursor", &cursor.to_string())]);
+        }
+        async move {
+            let operation = seek.map_or("page", |(lane, _)| lane);
+            let response = request
+                .send()
+                .await
+                .map_err(|e| http_error_detail("Screenshot HTTP request", e))?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Screenshot queue GET ({operation}) returned HTTP {}",
+                    response.status()
+                ));
+            }
+            response
+                .json::<Pending>()
+                .await
+                .map_err(|e| format!("Screenshot queue {operation} response: {e}"))
+        }
+    };
+    let mut pending = fetch(None).await?;
+    if pending.disabled {
+        return Ok(None);
+    }
+    if let Some(page) = &mut pending.page {
+        let now = chrono::Utc::now().timestamp_millis();
+        state.retry_at.retain(|_, deadline| *deadline > now);
+        let ready = |id: &i64| *id > 0 && !state.retry_at.contains_key(id);
+        let mut priority = Vec::new();
+        for (lane, head) in [
+            ("recovery", page.recovery_id),
+            ("live", page.live_id),
+            ("all", Some(0)),
+        ] {
+            let Some(mut cursor) = head else { continue };
+            if lane == "all" {
+                if !priority.is_empty()
+                    || page.frame_ids.iter().any(ready)
+                    || page.frame_ids.len() >= page.pending_count
+                {
+                    break;
+                }
+            } else if ready(&cursor) {
+                priority.push(cursor);
+                continue;
+            }
+            loop {
+                let next = fetch(Some((lane, cursor))).await?;
+                if next.disabled {
+                    return Ok(None);
+                }
+                let Some(candidates) = next.page else {
+                    // A rollback between requests can return a complete legacy list.
+                    return Ok(Some(select(state, next, size)));
+                };
+                let ids = candidates.frame_ids;
+                for &id in &ids {
+                    if id <= 0
+                        || (if lane == "live" {
+                            id >= cursor
+                        } else {
+                            id <= cursor
+                        })
+                    {
+                        return Err(format!(
+                            "Screenshot queue {lane} cursor did not advance; pending work retained"
+                        ));
+                    }
+                    cursor = id;
+                }
+                if let Some(&id) = ids.iter().find(|id| ready(id)) {
+                    if lane == "all" {
+                        page.frame_ids = ids;
+                    } else {
+                        priority.push(id);
+                    }
+                    break;
+                }
+                if ids.len() < size {
+                    break;
+                }
+            }
+        }
+        priority.dedup();
+        page.frame_ids.retain(|id| !priority.contains(id));
+        priority.append(&mut page.frame_ids);
+        page.frame_ids = priority;
+    }
+    Ok(Some(select(state, pending, size)))
+}
+
 pub(super) fn allowed(cfg: &EnterpriseSyncConfig) -> bool {
     crate::enterprise_policy::current_sync_streams().frame_images
         != crate::enterprise_policy::FrameImagesMode::Off
@@ -219,7 +439,28 @@ pub(super) struct Turn {
     pub unavailable: usize,
     pub progressed: bool,
     pub failed: bool,
+    capture_paused: bool,
 }
+fn pause_capture(
+    cfg: &EnterpriseSyncConfig,
+    state: &mut State,
+    mut turn: Turn,
+) -> Result<Turn, String> {
+    // A policy pause changes neither the server queue nor local retry deadlines.
+    // Retain one report across polls and restarts while the pause is in force.
+    state.phase = CAPTURE_PAUSED.into();
+    state.frame_id = None;
+    state.error = Some(Failure {
+        occurred_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        code: SCREENSHOT_LOCAL_SETTINGS_DISABLED.into(),
+        message: "Screenshot capture is disabled by current recording settings; accepted screenshots remain queued".into(),
+        frame_id: None,
+    });
+    save(cfg, state)?;
+    turn.capture_paused = true;
+    Ok(turn)
+}
+
 pub(super) async fn turn(
     cfg: &mut EnterpriseSyncConfig,
     local: &dyn LocalApiClient,
@@ -236,6 +477,18 @@ async fn turn_with_recovery<R: LicenseKeyRecovery + ?Sized>(
     recovery: &R,
 ) -> Result<Turn, String> {
     let mut state = load(cfg, "")?;
+    if state.phase == CAPTURE_PAUSED
+        && state.source_confirmed
+        && local
+            .screenshot_capture_disabled()
+            .map_err(|e| e.to_string())?
+        && local.initialized_upload_source_id().await.as_deref() == Some(state.source_id.as_str())
+    {
+        return Ok(Turn {
+            capture_paused: true,
+            ..Default::default()
+        });
+    }
     state.frame_id = None;
     state.phase = "authorizing".into();
     save(cfg, &state)?;
@@ -290,42 +543,55 @@ async fn turn_with_recovery<R: LicenseKeyRecovery + ?Sized>(
     state = load(prepared, &prepared.device_id)?;
     state.source_confirmed = true;
     identity(prepared, local).await.map_err(|e| e.to_string())?;
+    if local
+        .screenshot_capture_disabled()
+        .map_err(|e| e.to_string())?
+    {
+        return pause_capture(prepared, &mut state, Turn::default());
+    }
     state.phase = "listing".into();
     save(prepared, &state)?;
     let base = control_plane_base(&prepared.ingest_url).ok_or("invalid screenshot endpoint")?;
-    let response = http
-        .get(format!("{base}/api/enterprise/frame-requests"))
-        .header("X-License-Key", &prepared.license_key)
-        .header("X-Device-Id", &prepared.device_id)
-        .header("X-Screenpipe-Frame-Queues", "lanes-v1")
-        .send()
-        .await
-        .map_err(|e| http_error_detail("Screenshot HTTP request", e))?;
-    if !response.status().is_success() {
-        let cause = format!("Screenshot queue GET returned HTTP {}", response.status());
-        fail(prepared, &mut state, "screenshot_queue_failed", &cause).await?;
-        return Err(cause);
-    }
-    let pending: Pending = response.json().await.map_err(|e| e.to_string())?;
-    if pending.disabled {
-        fail(
-            prepared,
-            &mut state,
-            "screenshot_policy_disabled",
-            "Server disabled screenshot uploads",
-        )
-        .await?;
+    let page_size = frame_batch_max(crate::enterprise_policy::current_sync_streams().frame_images);
+    if page_size == 0 {
         return Ok(Turn::default());
     }
-    let ids = select(
-        &mut state,
-        pending,
-        frame_batch_max(crate::enterprise_policy::current_sync_streams().frame_images),
-    );
+    let ids = match list_ready(prepared, http, &base, &mut state, page_size).await {
+        Ok(Some(ids)) => ids,
+        Ok(None) => {
+            fail(
+                prepared,
+                &mut state,
+                "screenshot_policy_disabled",
+                "Server disabled screenshot uploads",
+            )
+            .await?;
+            return Ok(Turn::default());
+        }
+        Err(cause) => {
+            fail(prepared, &mut state, "screenshot_queue_failed", &cause).await?;
+            return Err(cause);
+        }
+    };
     let mut result = Turn::default();
     result.report.requested = ids.len();
     let mut entries = Vec::new();
     let mut bytes = 0;
+    type ReadResult = Option<Result<Option<Vec<u8>>, EnterpriseSyncError>>;
+    let queue_read = |id| -> BoxFuture<'_, ReadResult> {
+        async move {
+            if allowed(prepared)
+                && matches!(local.screenshot_capture_disabled(), Ok(false))
+                && identity(prepared, local).await.is_ok()
+            {
+                Some(local.fetch_frame_jpeg(id).await)
+            } else {
+                None
+            }
+        }
+        .boxed()
+    };
+    let mut prefetched: Option<MaybeDone<BoxFuture<'_, ReadResult>>> = None;
     for (index, id) in ids.iter().copied().enumerate() {
         if !allowed(prepared) {
             fail(
@@ -339,12 +605,30 @@ async fn turn_with_recovery<R: LicenseKeyRecovery + ?Sized>(
             break;
         }
         identity(prepared, local).await?;
+        if local
+            .screenshot_capture_disabled()
+            .map_err(|e| e.to_string())?
+        {
+            return pause_capture(prepared, &mut state, result);
+        }
         state.frame_id = Some(id);
         state.phase = "reading_image".into();
         if entries.is_empty() {
             save(prepared, &state)?;
         }
-        let entry = match local.fetch_frame_jpeg(id).await {
+        let ready = match prefetched.take() {
+            Some(mut read) => {
+                let mut read = Pin::new(&mut read);
+                read.as_mut().await;
+                read.take_output().flatten()
+            }
+            None => None,
+        };
+        let jpeg = match ready {
+            Some(jpeg) => jpeg,
+            None => local.fetch_frame_jpeg(id).await,
+        };
+        let entry = match jpeg {
             Ok(Some(bytes)) => {
                 match tokio::task::spawn_blocking(move || prepare_frame_jpeg(&bytes)).await {
                     Ok(Ok(jpeg)) => FrameUploadEntry::image(id, &jpeg),
@@ -363,6 +647,9 @@ async fn turn_with_recovery<R: LicenseKeyRecovery + ?Sized>(
                 }
             }
             Ok(None) => FrameUploadEntry::err(id, "not_found"),
+            Err(EnterpriseSyncError::BackfillImages(SCREENSHOT_LOCAL_SETTINGS_DISABLED)) => {
+                return pause_capture(prepared, &mut state, result);
+            }
             Err(e) => {
                 fail(prepared, &mut state, "screenshot_fetch_failed", e).await?;
                 result.failed = true;
@@ -408,7 +695,30 @@ async fn turn_with_recovery<R: LicenseKeyRecovery + ?Sized>(
             state.phase = "uploading".into();
             save(prepared, &state)?;
             for batch in split_frame_upload_requests(std::mem::take(&mut entries)) {
-                match upload_frame_batch(&upload_cfg, http, &batch).await {
+                if local
+                    .screenshot_capture_disabled()
+                    .map_err(|e| e.to_string())?
+                {
+                    return pause_capture(prepared, &mut state, result);
+                }
+                let upload = upload_frame_batch(&upload_cfg, http, &batch);
+                // Overlap the outgoing request with one local read. The next
+                // iteration rechecks policy and source before using the JPEG.
+                let response = match (prefetched.is_none(), ids.get(index + 1).copied()) {
+                    (true, Some(next)) => {
+                        let mut read = maybe_done(queue_read(next));
+                        tokio::pin!(upload);
+                        let response = tokio::select! {
+                            biased;
+                            response = &mut upload => response,
+                            () = &mut read => upload.await,
+                        };
+                        prefetched = Some(read);
+                        response
+                    }
+                    _ => upload.await,
+                };
+                match response {
                     Ok(ack) => {
                         for entry in &batch {
                             if entry.image_b64.is_some() && ack.stored.contains(&entry.frame_id) {
@@ -511,10 +821,12 @@ pub(super) async fn once(
     if !allowed(cfg) {
         return FrameFulfillReport::default();
     }
-    if let Ok(mut state) = load(cfg, "") {
-        state.retry_at.clear();
-        if let Err(error) = save(cfg, &state) {
-            warn!(%error,"Screenshot retry state could not be saved");
+    if matches!(local.screenshot_capture_disabled(), Ok(false)) {
+        if let Ok(mut state) = load(cfg, "") {
+            state.retry_at.clear();
+            if let Err(error) = save(cfg, &state) {
+                warn!(%error,"Screenshot retry state could not be saved");
+            }
         }
     }
     match turn(&mut cfg.clone(), local, http, None).await {
@@ -564,6 +876,7 @@ async fn run_with_recovery<R: LicenseKeyRecovery>(
         if *shutdown.borrow() {
             break;
         }
+        let paused = crate::search_only::is_active() || local.legacy_sync_disabled().await;
         let previous_error = load(&cfg, "")
             .ok()
             .and_then(|state| state.error.map(|e| e.occurred_at));
@@ -571,8 +884,8 @@ async fn run_with_recovery<R: LicenseKeyRecovery>(
             biased;
             _=stopped(&mut shutdown)=>break,
             changed=updates.changed()=>{ if changed.is_err() { break; } cfg=updates.borrow().clone(); continue; },
-            result=turn_with_recovery(&mut cfg,local.as_ref(),&http,Some(&publish),&recovery), if !crate::search_only::is_active()=>Some(result),
-            _=tokio::time::sleep(LOG_REQUEST_INTERVAL), if crate::search_only::is_active()=>None,
+            result=turn_with_recovery(&mut cfg,local.as_ref(),&http,Some(&publish),&recovery), if !paused=>Some(result),
+            _=tokio::time::sleep(LOG_REQUEST_INTERVAL), if paused=>None,
         };
         if let Some(Err(cause)) = &result {
             match load(&cfg, "") {
@@ -588,8 +901,9 @@ async fn run_with_recovery<R: LicenseKeyRecovery>(
                 Err(error) => warn!(%error,%cause,"Screenshot failure state is unreadable"),
             }
         }
+        let capture_paused = matches!(&result, Some(Ok(turn)) if turn.capture_paused);
         if let Some(Ok(turn)) = &result {
-            if turn.progressed {
+            if turn.progressed && !capture_paused {
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -599,7 +913,7 @@ async fn run_with_recovery<R: LicenseKeyRecovery>(
         let delay = LOG_REQUEST_INTERVAL;
         tokio::select! {
             _=tokio::time::sleep(delay)=>{},
-            _=local.wait_for_screenshot_work()=>{},
+            _=local.wait_for_screenshot_work(), if !capture_paused=>{},
             changed=updates.changed()=>{ if changed.is_err(){break;} cfg=updates.borrow().clone(); },
             _=stopped(&mut shutdown)=>break,
         }
@@ -614,14 +928,9 @@ pub(super) async fn report(
 ) -> Result<Option<String>, String> {
     // The persisted file is independently scoped and never cleared by metadata
     // uploads. Only errors cross this endpoint; server JPEG receipts own recovery.
-    let raw = match std::fs::symlink_metadata(path(cfg)) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
-            std::fs::read(path(cfg)).map_err(|e| e.to_string())?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err("screenshot diagnostic is not an owned regular file".into()),
+    let Some(state) = read_state(state_dir(cfg)?)? else {
+        return Ok(None);
     };
-    let state: State = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     if state.scope != scope(cfg) {
         return Ok(None);
     }
@@ -640,7 +949,7 @@ pub(super) async fn report(
     authorized.upload_mode =
         EnterpriseUploadMode::Blocked("screenshot diagnostic policy unresolved".into());
     authorized
-        .resolve_upload_mode()
+        .resolve_support_mode()
         .await
         .map_err(|e| e.to_string())?;
     if !matches!(

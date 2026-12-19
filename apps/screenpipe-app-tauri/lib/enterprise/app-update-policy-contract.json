@@ -1,0 +1,12 @@
+{
+  "modes": [
+    "screenpipe",
+    "manual"
+  ],
+  "default": {
+    "mode": "manual",
+    "default_auto_update": false,
+    "allow_employee_override": true,
+    "channel": "enterprise"
+  }
+}

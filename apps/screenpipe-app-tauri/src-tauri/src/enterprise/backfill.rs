@@ -483,6 +483,8 @@ mod tests {
             let ts = "2026-01-01T01:00:00+00:00";
             // A full page plus one row at one timestamp exercise the durable tie offset.
             let rows = (1..=super::FRAME_PAGE_LIMIT as i64 + 1).map(|id| FrameRow {
+                monitor_name: None,
+                focused: None,
                 accessibility_tree: Some(serde_json::json!([{"role":"Button","text":"", "properties":{"automation_id":"search"}}])),
                 frame_id: id,
                 timestamp: ts.into(),
@@ -677,7 +679,14 @@ mod tests {
             turns: turns.clone(),
         });
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let worker = tokio::spawn(run(cfg.clone(), local, shutdown, None));
+        let worker = tokio::spawn(run(
+            cfg.clone(),
+            local,
+            shutdown,
+            None,
+            std::time::Duration::ZERO,
+            tokio::sync::watch::channel(None).0,
+        ));
         // Existing worker tests use this ten-second transport deadline. Do not
         // advance the clock: the regression sleeps for the five-minute idle cycle.
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1489,6 +1498,8 @@ mod tests {
                     .skip(offset as usize)
                     .take(limit as usize)
                     .map(|id| FrameRow {
+                        monitor_name: None,
+                        focused: None,
                         accessibility_tree: None,
                         frame_id: id,
                         timestamp: "2026-01-01T01:00:00+00:00".into(),

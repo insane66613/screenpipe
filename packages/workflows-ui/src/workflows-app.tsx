@@ -43,6 +43,7 @@ import {
   FileCheck2,
   Keyboard,
   ListTree,
+  LoaderCircle,
   Plus,
   PanelLeftClose,
   PanelLeftOpen,
@@ -558,24 +559,26 @@ export function WorkflowsView({ refreshControl, emptyState, reviewIds, workflows
 export function CatalogPlaceholder({ detail = false, reconnecting = false, retry }: { detail?: boolean; reconnecting?: boolean; retry?: () => void }) {
   const ui = useGT();
   const bar = (width: string, height = 10) => <span className={styles.skeletonBar} style={{ width, height }} />;
-  const message = reconnecting ? ui("Connecting to Screenpipe…") : ui("Loading saved workflows…");
-  return <section aria-busy="true" aria-label={ui("Loading workflows")}>
-    {detail ? <div className={`${styles.pageHeader} ${styles.catalogHeader}`}><h1>{ui("Workflow")}</h1><span role="status" className={styles.catalogLoadStatus}>{message}</span></div> : <div className={`${styles.catalogHeader} ${styles.quietCatalogHeader}`}>
-      <div className={styles.catalogHeading}><h1>{ui("Your workflows")}</h1><div className={styles.catalogCount} aria-hidden="true">{bar("150px", 12)}</div></div>
-      <div className={styles.quietHeaderActions} aria-hidden="true">{bar("36px", 36)}</div>
-      <div className={styles.quietRefreshControls}><span role="status" className={`${styles.runProgress} ${styles.catalogLoadStatus}`}>{message}</span></div>
-    </div>}
-    {reconnecting && <div className={styles.catalogRefreshNotice}><span>We’ll load your workflows automatically when the connection returns.</span><button onClick={retry}>Retry loading</button></div>}
-    <div aria-hidden="true">
-      <div className={detail ? styles.skeletonDetail : styles.workflowGrid}>
+  return <>
+    <div className={`${styles.pageHeader} ${styles.catalogHeader}`}><h1>{detail ? ui("Workflow") : ui("Your workflows")}</h1></div>
+    <div className={`${styles.catalogLoadNotice} ${styles.catalogLoadingNotice}`}>
+      <LoaderCircle size={16} className={styles.catalogSpinner} aria-hidden="true" />
+      <div role="status">
+        <p className={styles.catalogNoticeTitle}>{reconnecting ? ui("Still connecting to Screenpipe…") : ui("Loading your workflows…")}</p>
+        {reconnecting && <p className={styles.catalogNoticeDetail}>{ui("Your workflows will load automatically when Screenpipe is ready.")}</p>}
+      </div>
+      {reconnecting && retry && <button type="button" className={styles.secondaryButton} onClick={retry}>{ui("Retry loading")}</button>}
+    </div>
+    <section aria-busy="true" aria-label={ui("Loading workflows")}>
+      <div className={detail ? styles.skeletonDetail : styles.workflowGrid} aria-hidden="true">
         {Array.from({ length: detail ? 3 : 4 }, (_, i) => <div key={i} className={`${styles.workflowCard} ${styles.skeletonCard}`}>
           <div className={styles.skeletonTitle}>{bar("78%", 20)}</div>
           <div className={styles.skeletonLines}>{bar("95%")}{bar("72%")}{detail && bar("64%")}</div>
           <div className={styles.cardFooter}>{bar("140px", 10)}{bar("16px", 10)}</div>
         </div>)}
       </div>
-    </div>
-  </section>;
+    </section>
+  </>;
 }
 
 function readableSkillInstructions(value: string) {
@@ -712,7 +715,7 @@ function WorkflowCorrection({ workflow, save }: { workflow: WorkflowMap; save: (
 }
 
 // Saved coverage notes can contain legacy capture names. Keep source quotations intact.
-export function WorkflowDetail({ breadcrumb, relatedWorkflows, openRelated, editorOptions, sourceLabel, observationsAvailable = true, canSaveAnswers, composerAccessory, active, onAnswersSaved, workflow, navigate, platform, workProfile, saveCorrection, saveEdits, onShareWorkflow, onShareDocument, workflowAgentActions }: { breadcrumb?: React.ReactNode; relatedWorkflows?: WorkflowMap[]; openRelated?: (id: string) => void; editorOptions?: WorkflowEditorOptions; sourceLabel?: string; observationsAvailable?: boolean; canSaveAnswers: boolean; composerAccessory?: WorkflowsAppProps["composerAccessory"]; active: boolean; onAnswersSaved: (workflow: WorkflowMap) => void; workflow: WorkflowMap | null; navigate: (view: AppView) => void; platform: WorkflowsPlatform; workProfile: WorkProfile | null; saveCorrection?: (note: string) => Promise<void>; saveEdits?: (draft: WorkflowEdit) => Promise<WorkflowMap>; onShareWorkflow?: WorkflowsAppProps["onShareWorkflow"]; onShareDocument?: WorkflowsAppProps["onShareDocument"]; workflowAgentActions?: WorkflowsAppProps["workflowAgentActions"] }) {
+export function WorkflowDetail({ desktopAppearance, breadcrumb, relatedWorkflows, openRelated, editorOptions, sourceLabel, observationsAvailable = true, canSaveAnswers, composerAccessory, active, onAnswersSaved, workflow, navigate, platform, workProfile, saveCorrection, saveEdits, onShareWorkflow, onShareDocument, workflowAgentActions }: { desktopAppearance?: boolean; breadcrumb?: React.ReactNode; relatedWorkflows?: WorkflowMap[]; openRelated?: (id: string) => void; editorOptions?: WorkflowEditorOptions; sourceLabel?: string; observationsAvailable?: boolean; canSaveAnswers: boolean; composerAccessory?: WorkflowsAppProps["composerAccessory"]; active: boolean; onAnswersSaved: (workflow: WorkflowMap) => void; workflow: WorkflowMap | null; navigate: (view: AppView) => void; platform: WorkflowsPlatform; workProfile: WorkProfile | null; saveCorrection?: (note: string) => Promise<void>; saveEdits?: (draft: WorkflowEdit) => Promise<WorkflowMap>; onShareWorkflow?: WorkflowsAppProps["onShareWorkflow"]; onShareDocument?: WorkflowsAppProps["onShareDocument"]; workflowAgentActions?: WorkflowsAppProps["workflowAgentActions"] }) {
   const shellNavigation = useContext(WorkflowShellContext);
   const ui = useGT();
   const [guideOpen, setGuideOpen] = useState(false);
@@ -781,15 +784,19 @@ export function WorkflowDetail({ breadcrumb, relatedWorkflows, openRelated, edit
 
   const agentActions = workflowAgentActions?.(workflow);
   const workflowActions = <div className={styles.workflowActions}>{agentActions}{onShareWorkflow && <button className={styles.skillButton} type="button" onClick={() => onShareWorkflow(workflow)}><Share2 size={14} />Share</button>}</div>;
-  const secondaryActions: WorkflowSecondaryAction[] = [
-    ...(platform.guides ? [{ label: hasGuide ? ui("Open SOP") : ui("Create SOP"), icon: BookOpen, shortcut: "P", onSelect: () => setGuideOpen(true) }] : []),
-    ...(platform.generateWorkflowSkill && platform.saveWorkflowSkill ? [{ label: skillGenerating ? ui("Creating skill…") : skillSaved ? platform.skillInstallMode === "preview" ? ui("Skill preview") : ui("Skill installed") : skillDraft ? ui("Review skill") : ui("Create skill"), icon: Sparkles, shortcut: "S", onSelect: openSkill }] : []),
-  ];
+  const sopActions: WorkflowSecondaryAction[] = platform.guides ? [{ label: hasGuide ? ui("Open SOP") : ui("Create SOP"), icon: BookOpen, shortcut: "P", onSelect: () => setGuideOpen(true) }] : [];
+  const skillActions: WorkflowSecondaryAction[] = platform.generateWorkflowSkill && platform.saveWorkflowSkill ? [{ label: skillGenerating ? ui("Creating skill…") : skillSaved ? platform.skillInstallMode === "preview" ? ui("Skill preview") : ui("Skill installed") : skillDraft ? ui("Review skill") : ui("Create skill"), icon: Sparkles, shortcut: "S", onSelect: openSkill }] : [];
+  const secondaryActions = [...sopActions, ...skillActions];
+  const sharing = desktopAppearance ? {
+    people: [...(onShareWorkflow ? [{ label: ui("Send snapshot"), icon: Share2, onSelect: () => onShareWorkflow(workflow) }] : []), ...sopActions],
+    agents: skillActions,
+    renderAgents: workflowAgentActions ? (close: () => void) => workflowAgentActions(workflow, close) : undefined,
+  } : undefined;
   return (
     <>
       {!shellNavigation && <nav className={styles.documentBreadcrumb} aria-label="Workflow breadcrumb"><button type="button" onClick={() => navigate("workflows")}>Workflows</button><span aria-hidden="true">/</span><span aria-current="page">{workflow.title}</span></nav>}
       {!shellNavigation && breadcrumb}
-      {saveEdits ? <WorkflowEditor {...editorOptions} relatedWorkflows={relatedWorkflows} openRelated={openRelated} key={workflow.id || workflow.title} workflow={workflow} save={saveEdits} actions={workflowActions} secondaryActions={secondaryActions} downloadDocument={platform.library?.downloadDocument} renderSource={observationsAvailable ? (stage, onImageLayoutChange) => <WorkflowStepEvidence workflow={workflow} stage={stage} platform={platform} onImageLayoutChange={onImageLayoutChange} /> : undefined} /> : <WorkflowDocument workflow={workflow} actions={workflowActions} secondaryActions={secondaryActions} downloadDocument={platform.library?.downloadDocument} sourceLabel={sourceLabel} readingModes={editorOptions?.readingModes ?? !editorOptions?.stepsOnly} reviewLabel={editorOptions?.reviewLabel ?? (workflow.reviewStatus === "reviewed" ? "Reviewed" : workflow.reviewStatus === "needs-edits" ? "Needs edits" : "Unreviewed")} mapRoutes={editorOptions?.mapRoutes}
+      {saveEdits ? <WorkflowEditor {...editorOptions} relatedWorkflows={relatedWorkflows} openRelated={openRelated} key={workflow.id || workflow.title} workflow={workflow} save={saveEdits} actions={workflowActions} sharing={sharing} secondaryActions={secondaryActions} downloadDocument={platform.library?.downloadDocument} renderSource={observationsAvailable ? (stage, onImageLayoutChange) => <WorkflowStepEvidence workflow={workflow} stage={stage} platform={platform} onImageLayoutChange={onImageLayoutChange} /> : undefined} /> : <WorkflowDocument workflow={workflow} actions={workflowActions} sharing={sharing} secondaryActions={secondaryActions} downloadDocument={platform.library?.downloadDocument} sourceLabel={sourceLabel} readingModes={editorOptions?.readingModes ?? !editorOptions?.stepsOnly} reviewLabel={editorOptions?.reviewLabel ?? (workflow.reviewStatus === "reviewed" ? "Reviewed" : workflow.reviewStatus === "needs-edits" ? "Needs edits" : "Unreviewed")} mapRoutes={editorOptions?.mapRoutes}
         renderSource={observationsAvailable ? stage => <WorkflowStepEvidence workflow={workflow} stage={stage} platform={platform} /> : undefined} />}
       <div className={styles.workflowNotes}>
       {saveCorrection && !platform.assistant?.saveFeedback && <WorkflowCorrection key={`correction:${workflow.title}`} workflow={workflow} save={saveCorrection} />}
@@ -1315,7 +1322,7 @@ export function WorkflowsApp({ onUsageEvent, modelControl, readyWorkflowIds, rev
   let content: React.ReactNode;
   switch (view) {
     case "workflows": content = <WorkflowsView documentFilters={!activeScope || activeScope.kind === "personal"} reviewIds={reviewIds} activityState={runActivity} analysisUnavailableReason={onAnalysisUnavailable ? undefined : analysisUnavailableReason} workflows={workflows} knownWorkflowCount={knownWorkflows.length} query={query} setQuery={setQuery} openWorkflow={openWorkflow} analyze={() => void analyze()} analyzing={analyzing} error={analysisError || reviewError} stop={platform.cancelAnalysisJob ? () => { void platform.cancelAnalysisJob!().catch(error => setAnalysisError(String(error))); } : undefined} updatedAt={analysis?.analyzedAt} checkedThrough={analysis?.checkedThrough} changes={analysis?.changes} job={analysisJob} subscribe={platform.subscribeAnalysisActivity} />; break;
-    case "workflow": content = <WorkflowDetail breadcrumb={workflowTrail.length > 0 ? <nav aria-label="Workflow path">{workflowTrail.map((id,i)=><button className={styles.backButton} key={`${id}-${i}`} onClick={()=>{const index=workflows.findIndex(w=>w.id===id);if(index>=0){setSelectedWorkflow(index);setWorkflowTrail(workflowTrail.slice(0,i));navigate("workflow");}}}>{workflows.find(w=>w.id===id)?.title ?? "Previous workflow"} /</button>)}</nav> : undefined} relatedWorkflows={workflows} openRelated={id=>{const index=workflows.findIndex(w=>w.id===id);if(index>=0){setWorkflowTrail(trail=>[...trail.slice(-9),activeWorkflow!.id!]);setSelectedWorkflow(index);navigate("workflow");}}} canSaveAnswers={catalogReady && (!activeScope || activeScope.kind === "personal")} composerAccessory={composerAccessory} active={active} onAnswersSaved={saved => setAnalysis(current => current ? { ...current, analysis: { ...current.analysis, workflows: current.analysis.workflows.map(w => (w.id ?? w.title) === (saved.id ?? saved.title) && (saved.revision ?? 0) >= (w.revision ?? 0) ? saved : w) } } : current)} key={activeWorkflow?.id || activeWorkflow?.title} onShareWorkflow={onShareWorkflow} onShareDocument={onShareDocument} workflowAgentActions={workflowAgentActions} workflow={activeWorkflow} navigate={navigate} platform={platform} workProfile={workProfile} saveEdits={catalogReady && platform.saveWorkflowEdits && (!activeScope || activeScope.kind === "personal") ? async (draft) => {
+    case "workflow": content = <WorkflowDetail desktopAppearance={desktopAppearance} breadcrumb={workflowTrail.length > 0 ? <nav aria-label="Workflow path">{workflowTrail.map((id,i)=><button className={styles.backButton} key={`${id}-${i}`} onClick={()=>{const index=workflows.findIndex(w=>w.id===id);if(index>=0){setSelectedWorkflow(index);setWorkflowTrail(workflowTrail.slice(0,i));navigate("workflow");}}}>{workflows.find(w=>w.id===id)?.title ?? "Previous workflow"} /</button>)}</nav> : undefined} relatedWorkflows={workflows} openRelated={id=>{const index=workflows.findIndex(w=>w.id===id);if(index>=0){setWorkflowTrail(trail=>[...trail.slice(-9),activeWorkflow!.id!]);setSelectedWorkflow(index);navigate("workflow");}}} canSaveAnswers={catalogReady && (!activeScope || activeScope.kind === "personal")} composerAccessory={composerAccessory} active={active} onAnswersSaved={saved => setAnalysis(current => current ? { ...current, analysis: { ...current.analysis, workflows: current.analysis.workflows.map(w => (w.id ?? w.title) === (saved.id ?? saved.title) && (saved.revision ?? 0) >= (w.revision ?? 0) ? saved : w) } } : current)} key={activeWorkflow?.id || activeWorkflow?.title} onShareWorkflow={onShareWorkflow} onShareDocument={onShareDocument} workflowAgentActions={workflowAgentActions} workflow={activeWorkflow} navigate={navigate} platform={platform} workProfile={workProfile} saveEdits={catalogReady && platform.saveWorkflowEdits && (!activeScope || activeScope.kind === "personal") ? async (draft) => {
       let saved: WorkflowMap;
       try { saved = await platform.saveWorkflowEdits!(draft); }
       catch (error) {
@@ -1343,8 +1350,14 @@ export function WorkflowsApp({ onUsageEvent, modelControl, readyWorkflowIds, rev
   const detailAwaitingCatalog = view === "workflow" && !catalogReady;
   if (catalogView && (!knownWorkflows.length || detailAwaitingCatalog) && (catalogLoading || catalogLoadError)) {
     content = catalogLoading ? <CatalogPlaceholder detail={view === "workflow"} reconnecting={catalogReconnecting} retry={refreshRuntime} /> : <>
-      <div className={`${styles.pageHeader} ${styles.catalogHeader}`}><h1>Your workflows</h1></div>
-      <section className={styles.catalogLoadError} role="alert"><AlertTriangle size={20} /><h2>Couldn’t load your workflows</h2><p>Your saved workflows haven’t been changed. Try loading them again.</p><button className={styles.primaryButton} onClick={refreshRuntime}><RefreshCw size={14} />Retry loading</button></section>
+      <div className={`${styles.pageHeader} ${styles.catalogHeader}`}><h1>{view === "workflow" ? ui("Workflow") : ui("Your workflows")}</h1></div>
+      <div className={styles.catalogLoadNotice}>
+        <AlertTriangle size={16} aria-hidden="true" />
+        <div role="alert">
+          <h2 className={styles.catalogNoticeTitle}>{ui("Couldn’t load your workflows")}</h2>
+        </div>
+        <button type="button" className={styles.secondaryButton} onClick={refreshRuntime}><RefreshCw size={14} aria-hidden="true" />{ui("Retry loading")}</button>
+      </div>
     </>;
   } else if (catalogView && analysis) {
     // Keep the document at the same React position while its catalog refreshes.

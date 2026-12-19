@@ -6,9 +6,8 @@ name: Linux AppImage Smoke
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "11 10 * * *"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
     paths:
       - ".github/scripts/linux/bundle-appimage-runtime-deps.sh"
@@ -18,18 +17,22 @@ on:
       - ".github/scripts/linux/verify-pipewire-runtime-packages.sh"
       - ".github/workflows/linux-appimage-smoke.yml"
       - ".github/workflows/release-app.yml"
-      - ".github/workflows/release-enterprise.yml"
+      - ".github/scripts/stamp-linux-release-edition.ts"
       - "apps/screenpipe-app-tauri/scripts/pre_build.js"
       - "apps/screenpipe-app-tauri/package.json"
       - "apps/screenpipe-app-tauri/bun.lock"
       - "apps/screenpipe-app-tauri/src-tauri/Cargo.toml"
       - "apps/screenpipe-app-tauri/src-tauri/Cargo.lock"
       - "apps/screenpipe-app-tauri/src-tauri/build.rs"
+      - "apps/screenpipe-app-tauri/src-tauri/src/app_mode.rs"
       - "apps/screenpipe-app-tauri/src-tauri/tauri*.conf.json"
 
 concurrency:
   group: linux-appimage-smoke-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -37,6 +40,7 @@ env:
 
 jobs:
   appimage-smoke:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Build AppImage and smoke on Debian 13
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -145,14 +149,14 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cp apps/screenpipe-app-tauri/src-tauri/tauri.enterprise.conf.json \
-             apps/screenpipe-app-tauri/src-tauri/tauri.conf.json
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
 
-          config_path = Path("apps/screenpipe-app-tauri/src-tauri/tauri.conf.json")
-          data = json.loads(config_path.read_text())
+          config = Path("apps/screenpipe-app-tauri/src-tauri/tauri.enterprise.conf.json")
+          config_path = Path(os.environ["RUNNER_TEMP"]) / "tauri.enterprise.smoke.json"
+          data = json.loads(config.read_text())
           data["bundle"]["createUpdaterArtifacts"] = False
           data.setdefault("plugins", {}).setdefault("updater", {})["active"] = False
           config_path.write_text(json.dumps(data, indent=2) + "\n")
@@ -198,7 +202,16 @@ jobs:
           BUNDLE_DIR="src-tauri/target/x86_64-unknown-linux-gnu/release/bundle"
           rm -rf "${BUNDLE_DIR}" 2>/dev/null || true
 
-          bunx tauri build -v --target x86_64-unknown-linux-gnu --features enterprise-build,redact-onnx-cpu
+          cp src-tauri/tauri.prod.conf.json src-tauri/tauri.conf.json
+          bunx tauri build -v --no-bundle --target x86_64-unknown-linux-gnu --features official-build,redact-onnx-cpu
+
+          executable="${BUNDLE_DIR%/bundle}/screenpipe-app"
+          "$executable" --release-package-smoke consumer
+          bun "$GITHUB_WORKSPACE/.github/scripts/stamp-linux-release-edition.ts" "$executable"
+          "$executable" --release-package-smoke enterprise
+
+          cp "$RUNNER_TEMP/tauri.enterprise.smoke.json" src-tauri/tauri.conf.json
+          bunx tauri bundle -v --target x86_64-unknown-linux-gnu --features official-build,redact-onnx-cpu
 
       - name: Repack AppImage with bundled runtime deps
         working-directory: apps/screenpipe-app-tauri
@@ -333,6 +346,7 @@ jobs:
               fi
 
               export LD_LIBRARY_PATH=/smoke/squashfs-root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+              su smoke-user -c "LD_LIBRARY_PATH=/smoke/squashfs-root/usr/lib /smoke/squashfs-root/usr/bin/screenpipe-app --release-package-smoke enterprise"
               squashfs-root/usr/bin/ffmpeg -version
               squashfs-root/usr/bin/ffprobe -version
               squashfs-root/usr/bin/tesseract --version

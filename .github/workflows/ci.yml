@@ -21,6 +21,7 @@ on:
       - '.github/workflows/ci.yml'
       - '.github/scripts/**'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '**.rs'
       - 'crates/screenpipe-core/assets/**'
@@ -36,11 +37,30 @@ concurrency:
   # Keep scheduled/manual runs separate via event_name.
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   GIT_LFS_SKIP_SMUDGE: 1
 
 jobs:
+  test-hidden-bun-launches:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Windows Bun launchers
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ast-grep"
+          "$RUNNER_TEMP/ast-grep/bin/pip" install ast-grep-cli==0.40.0
+          "$RUNNER_TEMP/ast-grep/bin/ast-grep" test --skip-snapshot-tests \
+            --config .github/scripts/ast-grep/sgconfig.yml
+          "$RUNNER_TEMP/ast-grep/bin/ast-grep" scan --format github \
+            --config .github/scripts/ast-grep/sgconfig.yml \
+            crates apps/screenpipe-app-tauri/src-tauri/src
+
   test-sqlite-recovery-windows:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # This package needs only bundled SQLite. Exercise NTFS links and WAL
     # recovery independently of the full engine's media dependency build.
     runs-on: windows-2022
@@ -56,6 +76,7 @@ jobs:
         run: cargo test --locked -p screenpipe-sqlite-recovery -- --nocapture
 
   test-ubuntu:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     # A hung test otherwise burns the 6-hour GitHub default and blocks the
     # merge queue; a cold cached run finishes well under this.
@@ -121,18 +142,16 @@ jobs:
         run: cargo test --workspace --exclude screenpipe-rfdetr-mlx
 
   test-windows:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # windows-2019 reached end-of-life on the GitHub-hosted runner fleet
     # (deprecation message in CI logs since mid-2025). Stay on a supported
     # image so we keep getting security patches and can pin a stable build
     # toolchain.
     runs-on: windows-2022
     # A hung test otherwise burns the 6-hour GitHub default; cold Windows
-    # builds (ORT/OpenBLAS) are slow but finish well under this.
+    # builds (ORT) are slow but finish well under this.
     timeout-minutes: 120
     env:
-      # Single source of truth for the ONNX Runtime version. Referenced by
-      # the download URL, the extract dirname, the DLL staging src path, and
-      # the PATH-append step below. Bump this in one place instead of four.
       ONNXRUNTIME_VERSION: "1.24.2"
     steps:
       - uses: actions/checkout@v4
@@ -204,12 +223,18 @@ jobs:
             Write-Host "7-Zip already present at $sevenZipDir"
             exit 0
           }
-          $7zipUrl = "https://7-zip.org/a/7z2301-x64.exe"
+          $7zipUrls = @(
+            "https://7-zip.org/a/7z2301-x64.exe",
+            "https://www.7-zip.org/a/7z2301-x64.exe",
+            "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-x64.exe"
+          )
           $7zipInstaller = "7z-installer.exe"
           $downloaded = $false
-          for ($i = 1; $i -le 5; $i++) {
+          for ($i = 1; $i -le 6; $i++) {
+            $url = $7zipUrls[($i - 1) % $7zipUrls.Count]
             try {
-              Invoke-WebRequest -Uri $7zipUrl -OutFile $7zipInstaller -UseBasicParsing -TimeoutSec 60
+              Write-Host "Downloading 7-Zip from $url (attempt $i)..."
+              Invoke-WebRequest -Uri $url -OutFile $7zipInstaller -UseBasicParsing -TimeoutSec 60
               $downloaded = $true
               break
             } catch {
@@ -225,14 +250,25 @@ jobs:
       - name: Download ONNX Runtime (CPU)
         shell: pwsh
         run: |
-          $version = "${{ env.ONNXRUNTIME_VERSION }}"
-          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$version/onnxruntime-win-x64-$version.zip"
-          $zipFile = "onnxruntime-win-x64-$version.zip"
-          $extractDir = "apps/screenpipe-app-tauri/src-tauri/onnxruntime-win-x64-$version"
+          $version = $env:ONNXRUNTIME_VERSION
+          $package = 'microsoft.ml.onnxruntime'
+          $url = "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg"
+          $zipFile = Join-Path $env:RUNNER_TEMP "onnxruntime-$version.zip"
+          $libDir = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$version"
           Invoke-WebRequest -Uri $url -OutFile $zipFile
-          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-          7z x $zipFile -o"apps/screenpipe-app-tauri/src-tauri/" -y
-          Write-Host "ONNX Runtime extracted to $extractDir"
+          7z e $zipFile "-o$libDir" -y 'runtimes/win-x64/native/onnxruntime*.dll' 'runtimes/win-x64/native/onnxruntime.lib'
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Windows x64 ONNX Runtime from $url (7-Zip exit $LASTEXITCODE)" }
+          foreach ($name in @('onnxruntime.dll', 'onnxruntime.lib')) {
+            $file = Join-Path $libDir $name
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0) {
+              throw "Missing or empty Windows x64 ONNX Runtime file $file from $url"
+            }
+          }
+          # Link the test binaries against the CPU runtime staged here.
+          "ORT_LIB_LOCATION=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ORT_PREFER_DYNAMIC_LINK=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The audio build script otherwise tries to fetch legacy ONNX Runtime 1.22.0.
+          "SCREENPIPE_SKIP_ONNX_DOWNLOAD=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Run pre_build.js
         shell: bash
@@ -245,14 +281,11 @@ jobs:
           mkdir -p target/debug/deps || true
           cp crates/screenpipe-screen/tests/testing_OCR.png target/debug/deps/
 
-      # Windows test binaries dynamically link both ONNX Runtime and OpenBLAS.
-      # Cargo does not copy either runtime next to the test executable, so the
-      # loader exits with STATUS_DLL_NOT_FOUND (0xc0000135) before the test
-      # harness starts. Stage both runtimes once for all release-dev tests.
+      # Cargo does not stage ONNX Runtime next to the test executable.
       - name: Stage Windows runtime DLLs next to test binary
         shell: pwsh
         run: |
-          $src = "${{ github.workspace }}/apps/screenpipe-app-tauri/src-tauri/onnxruntime-win-x64-${{ env.ONNXRUNTIME_VERSION }}/lib"
+          $src = $env:ORT_LIB_LOCATION
           $dst = "${{ github.workspace }}/target/x86_64-pc-windows-msvc/release-dev/deps"
           if (-not (Test-Path $dst)) {
             New-Item -ItemType Directory -Path $dst -Force | Out-Null
@@ -262,20 +295,6 @@ jobs:
           # once cached, every subsequent test binary fails ORT load.
           # See e2e-test.yml for the same fix in the e2e-windows job.
           Get-ChildItem -Path $src -Filter "onnxruntime*.dll" | ForEach-Object {
-            $dest = Join-Path $dst $_.Name
-            if (Test-Path $dest) { Remove-Item -Path $dest -Force }
-            [System.IO.File]::Copy($_.FullName, $dest, $true)
-          }
-          # screenpipe-engine enables qwen3-asr by default. antirez-asr-sys
-          # links libopenblas dynamically, so its test executable cannot even
-          # enter main unless the OpenBLAS DLL is in the loader search path.
-          # The narrower screenpipe-screen/core tests above do not expose this.
-          $openblasBin = Join-Path $env:OPENBLAS_PATH "bin"
-          $openblasDlls = @(Get-ChildItem -Path $openblasBin -Filter "*.dll")
-          if ($openblasDlls.Count -eq 0) {
-            throw "No OpenBLAS runtime DLL found in $openblasBin"
-          }
-          $openblasDlls | ForEach-Object {
             $dest = Join-Path $dst $_.Name
             if (Test-Path $dest) { Remove-Item -Path $dest -Force }
             [System.IO.File]::Copy($_.FullName, $dest, $true)
@@ -305,30 +324,19 @@ jobs:
               Write-Host "WARNING: $crt not in System32 — runner image may have changed"
             }
           }
-          Get-ChildItem -Path $dst -Filter "*.dll" | Where-Object { $_.Name -match "(onnxruntime|openblas|vcruntime|msvcp)" } | ForEach-Object {
+          Get-ChildItem -Path $dst -Filter "*.dll" | Where-Object { $_.Name -match "(onnxruntime|vcruntime|msvcp)" } | ForEach-Object {
             if ($_.Length -eq 0) {
               throw "Staged DLL is 0 bytes: $($_.Name) — source likely corrupt"
             }
             Write-Host "$($_.Name)  $($_.Length) bytes"
           }
 
-      # Add native DLL dirs to PATH for ALL cargo-test steps below.
-      # screenpipe-engine directly imports both onnxruntime.dll and
-      # libopenblas.dll. pre_build.js sets OPENBLAS_PATH to the package
-      # root, but the Windows loader needs its bin/ directory on PATH.
-      - name: Add native DLL dirs to PATH for cargo tests
+      - name: Add ONNX Runtime to PATH for cargo tests
         shell: pwsh
         run: |
-          $ortLib = "${{ github.workspace }}/apps/screenpipe-app-tauri/src-tauri/onnxruntime-win-x64-${{ env.ONNXRUNTIME_VERSION }}/lib"
-          $openblasBin = Join-Path $env:OPENBLAS_PATH "bin"
-          $openblasDll = Join-Path $openblasBin "libopenblas.dll"
-          if (-not (Test-Path $openblasDll)) {
-            throw "Required OpenBLAS runtime DLL not found: $openblasDll"
-          }
+          $ortLib = $env:ORT_LIB_LOCATION
           echo $ortLib | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo $openblasBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Write-Host "PATH appended: $ortLib"
-          Write-Host "PATH appended: $openblasBin"
 
       - name: Validate complete local API router on Windows
         env:
@@ -359,12 +367,6 @@ jobs:
       - name: Run specific Windows OCR cargo test
         env:
           RUSTFLAGS: ""  # LTCG removed: aligns CI test codegen with release builds (LTCG could emit AVX-512 on Xeon runners)
-          # Link ONNX Runtime via ort's download-binaries (pyke prebuilt), same as the
-          # green release-app.yml. Setting ORT_LIB_LOCATION forces ort-sys into system
-          # static-linking, which needs onnxruntime_common.lib + the static _deps tree
-          # the dynamic MS prebuilt doesn't ship -> "ort-sys could not link" (#4173
-          # fallout, after Windows x86_64 moved off load-dynamic). The MS zip staged
-          # above still provides the runtime DLL.
           # Use prebuilt NASM objects on Windows: https://aws.github.io/aws-lc-rs/requirements/windows.html#prebuilt-nasm-objects
           AWS_LC_SYS_PREBUILT_NASM: "1"
         # --profile release-dev, not --release: the release profile is the
@@ -376,12 +378,6 @@ jobs:
       - name: Run PII removal tests
         env:
           RUSTFLAGS: ""  # LTCG removed: aligns CI test codegen with release builds (LTCG could emit AVX-512 on Xeon runners)
-          # Link ONNX Runtime via ort's download-binaries (pyke prebuilt), same as the
-          # green release-app.yml. Setting ORT_LIB_LOCATION forces ort-sys into system
-          # static-linking, which needs onnxruntime_common.lib + the static _deps tree
-          # the dynamic MS prebuilt doesn't ship -> "ort-sys could not link" (#4173
-          # fallout, after Windows x86_64 moved off load-dynamic). The MS zip staged
-          # above still provides the runtime DLL.
           # Use prebuilt NASM objects on Windows: https://aws.github.io/aws-lc-rs/requirements/windows.html#prebuilt-nasm-objects
           AWS_LC_SYS_PREBUILT_NASM: "1"
         # release-dev, not release — see the OCR test step above.
@@ -390,12 +386,6 @@ jobs:
       - name: Run PII redaction tests
         env:
           RUSTFLAGS: ""  # LTCG removed: aligns CI test codegen with release builds (LTCG could emit AVX-512 on Xeon runners)
-          # Link ONNX Runtime via ort's download-binaries (pyke prebuilt), same as the
-          # green release-app.yml. Setting ORT_LIB_LOCATION forces ort-sys into system
-          # static-linking, which needs onnxruntime_common.lib + the static _deps tree
-          # the dynamic MS prebuilt doesn't ship -> "ort-sys could not link" (#4173
-          # fallout, after Windows x86_64 moved off load-dynamic). The MS zip staged
-          # above still provides the runtime DLL.
           # Use prebuilt NASM objects on Windows: https://aws.github.io/aws-lc-rs/requirements/windows.html#prebuilt-nasm-objects
           AWS_LC_SYS_PREBUILT_NASM: "1"
         # release-dev, not release — see the OCR test step above.
@@ -404,13 +394,10 @@ jobs:
       # pipes_test removed — pipe manager system deleted in #2212
 
   test-macos:
-    # Pinned off `macos-latest`: that label rolled to the Xcode 26.5 image whose
-    # clang toolchain is missing `clang_rt.osx`, so `cargo test`'s debug link
-    # fails with `ld: library 'clang_rt.osx' not found` (green on the 3 prior
-    # commits, then red on the next 2 with no related code change). macos-14
-    # (Sonoma) has a complete toolchain and is proven here — e2e-macos.yml builds
-    # screenpipe-screen on it and passes. Revisit when macos-latest is fixed.
-    runs-on: macos-14
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Pin the supported Sequoia image. The hosted Sonoma image was retired,
+    # and the Xcode 26.5 image previously failed to link the Rust tests.
+    runs-on: macos-15
     # A hung test otherwise burns the 6-hour GitHub default and blocks the
     # merge queue.
     timeout-minutes: 90

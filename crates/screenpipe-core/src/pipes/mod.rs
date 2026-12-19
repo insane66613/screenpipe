@@ -18,7 +18,6 @@ pub mod mcp_access;
 pub mod permissions;
 pub mod preset_fallback;
 pub mod sync;
-pub(crate) mod trajectory;
 
 use crate::agents::{
     chat_destination::{
@@ -26,6 +25,7 @@ use crate::agents::{
     },
     cloud::CloudAgentConfig,
     pi::{pi_event_protocol_error, pi_package_enabled, PiExecutor},
+    workflow_mastra::{self, WorkflowMastraExecutor},
     AgentExecutor, ExecutionHandle, SharedPid, STOP_REQUESTED_PID,
 };
 use crate::pipes::builtin_migrations::migrate_builtin_pipe_text;
@@ -102,26 +102,6 @@ const BUNDLED_BUILTIN_PIPES: &[(&str, &str)] = &[
     (
         "workflow-maintain",
         include_str!("../../assets/pipes/workflow-maintain/pipe.md"),
-    ),
-    (
-        "workflow-activity",
-        include_str!("../../assets/pipes/workflow-activity/pipe.md"),
-    ),
-    (
-        "workflow-patterns",
-        include_str!("../../assets/pipes/workflow-patterns/pipe.md"),
-    ),
-    (
-        "workflow-procedures",
-        include_str!("../../assets/pipes/workflow-procedures/pipe.md"),
-    ),
-    (
-        "workflow-timing",
-        include_str!("../../assets/pipes/workflow-timing/pipe.md"),
-    ),
-    (
-        "workflow-discovery",
-        include_str!("../../assets/pipes/workflow-discovery/pipe.md"),
     ),
     (
         "skill-learning",
@@ -2997,6 +2977,23 @@ async fn setup_pipe_permissions(
     }
 }
 
+fn mastra_workflow_preset(
+    config: &PipeConfig,
+    executors: &HashMap<String, Arc<dyn AgentExecutor>>,
+) -> Option<ResolvedPreset> {
+    if config.agent != "pi"
+        || config.run_in.is_some()
+        || is_enterprise_managed(config)
+        || !crate::workflows::workspace::is_task(&config.name)
+        || !executors.contains_key(workflow_mastra::AGENT)
+    {
+        return None;
+    }
+    // Pi handles other preset transports and reports any invalid saved choice.
+    let preset = crate::workflows::model_choice::selected_provider().ok()?;
+    matches!(preset.provider.as_deref(), Some("screenpipe" | "ollama")).then_some(preset)
+}
+
 fn event_runs_are_read_only(config: &PipeConfig) -> bool {
     config
         .config
@@ -3048,6 +3045,8 @@ pub struct PipeManager {
     logs: Arc<Mutex<HashMap<String, VecDeque<PipeRunLog>>>>,
     /// Currently running pipe PIDs.
     running: Arc<Mutex<HashMap<String, ExecutionHandle>>>,
+    /// Serializes enable/disable with manual and scheduled run admission.
+    lifecycle: Arc<Mutex<()>>,
     /// Currently running execution IDs (for stop API).
     running_execution_ids: Arc<Mutex<HashMap<String, i64>>>,
     /// Shutdown signal for the scheduler.
@@ -3099,12 +3098,29 @@ pub struct PipeManager {
 }
 
 impl PipeManager {
+    /// Desktop builds ship a self-contained runner. Keep the environment
+    /// override used by the standalone engine and development fixtures.
+    pub fn set_bundled_workflow_runner(&mut self, runner: PathBuf) {
+        if let Some(pi) = self.executors.get("pi").cloned() {
+            self.executors
+                .entry(workflow_mastra::AGENT.to_string())
+                .or_insert_with(|| Arc::new(WorkflowMastraExecutor::new(runner, pi)));
+        }
+    }
+
     pub fn new(
         pipes_dir: PathBuf,
-        executors: HashMap<String, Arc<dyn AgentExecutor>>,
+        mut executors: HashMap<String, Arc<dyn AgentExecutor>>,
         store: Option<Arc<dyn PipeStore>>,
         api_port: u16,
     ) -> Self {
+        if let Some(executor) = executors
+            .get("pi")
+            .cloned()
+            .and_then(WorkflowMastraExecutor::from_env)
+        {
+            executors.insert(workflow_mastra::AGENT.to_string(), Arc::new(executor));
+        }
         // Initialize fallback registry from the screenpipe data dir
         let screenpipe_dir = pipes_dir.parent().unwrap_or(&pipes_dir);
         let registry = Arc::new(preset_fallback::PresetFallbackRegistry::new(screenpipe_dir));
@@ -3116,6 +3132,7 @@ impl PipeManager {
             pipes: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle: Arc::new(Mutex::new(())),
             running_execution_ids: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx: None,
             scheduler_handle: None,
@@ -3152,6 +3169,7 @@ impl PipeManager {
             pipes: self.pipes.clone(),
             logs: self.logs.clone(),
             running: self.running.clone(),
+            lifecycle: self.lifecycle.clone(),
             running_execution_ids: self.running_execution_ids.clone(),
             shutdown_tx: None,
             scheduler_handle: None,
@@ -4101,6 +4119,7 @@ impl PipeManager {
         run_context: Option<&str>,
         event_context: Option<BackgroundEventContext>,
     ) -> Result<Option<i64>> {
+        let lifecycle = self.lifecycle.lock().await;
         validate_pipe_identifier(name)?;
         let (config, body, _raw) = {
             let pipes = self.pipes.lock().await;
@@ -4133,6 +4152,7 @@ impl PipeManager {
             }
             running.insert(name.to_string(), handle);
         }
+        drop(lifecycle);
 
         // Defense-in-depth: check PID file (cross-process lock)
         if let Some(existing_pid) = read_pid_file(&self.pipes_dir, name) {
@@ -4168,7 +4188,17 @@ impl PipeManager {
             preset_prompt,
             run_agent,
             run_executor_config,
-        ) = if let Some(chat_config) = existing_chat_executor_config(&config) {
+        ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
+            (
+                preset.model,
+                preset.provider,
+                preset.url,
+                None,
+                preset.prompt,
+                workflow_mastra::AGENT.to_string(),
+                None,
+            )
+        } else if let Some(chat_config) = existing_chat_executor_config(&config) {
             (
                 "existing chat".to_string(),
                 None,
@@ -4345,6 +4375,9 @@ impl PipeManager {
             self.api_port,
             preset_prompt.as_deref(),
             combined_context.as_deref(),
+            event_context
+                .as_ref()
+                .map(|event| (event.name.as_str(), &event.data)),
         );
         let pipe_name = name.to_string();
 
@@ -4391,7 +4424,7 @@ impl PipeManager {
                 warn!("failed to pre-configure pi provider: {}", e);
             }
         }
-        if matches!(run_agent.as_str(), "pi" | "acp") {
+        if matches!(run_agent.as_str(), "pi" | "acp" | workflow_mastra::AGENT) {
             pipe_token = setup_pipe_permissions(
                 &pipe_dir,
                 &config,
@@ -4430,26 +4463,11 @@ impl PipeManager {
             let drain_pipe_name = pipe_name.clone();
             let drain_exec_id = exec_id.unwrap_or(0);
             let drain_on_output = on_output.clone();
-            // Tee the full agent event stream to a per-run trajectory file
-            // (model-training/eval export). Best-effort: None on IO failure.
-            let mut drain_trajectory = trajectory::TrajectoryWriter::create(
-                &pipes_dir_for_log,
-                &drain_pipe_name,
-                drain_exec_id,
-                &run_model,
-                &prompt,
-            );
             tokio::spawn(async move {
                 while let Some(line) = line_rx.recv().await {
-                    if let Some(ref mut tw) = drain_trajectory {
-                        tw.append_line(&line);
-                    }
                     if let Some(ref cb) = drain_on_output {
                         cb(&drain_pipe_name, drain_exec_id, history_enabled, &line);
                     }
-                }
-                if let Some(tw) = drain_trajectory.take() {
-                    tw.finish();
                 }
                 // Channel closed — pipe process exited. Emit a done sentinel.
                 if let Some(ref cb) = drain_on_output {
@@ -4490,9 +4508,7 @@ impl PipeManager {
                     Some(&pipe_system_prompt),
                     mcp_allowlist_arg(&mcp_server_allowlist),
                     // Owner tag: must match the frontend's pipeSessionId()
-                    // format (`pipe:<name>:<execId>`) so the owned-browser
-                    // sidebar shows navigations when the user is watching this
-                    // pipe.
+                    // format (`pipe:<name>:<execId>`) for source links.
                     Some(session_owner.as_str()),
                     run_executor_config.as_ref(),
                 ),
@@ -4747,6 +4763,7 @@ impl PipeManager {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PipeRunOutcome>> + Send + 'a>>
     {
         Box::pin(async move {
+            let lifecycle = self.lifecycle.lock().await;
             validate_pipe_identifier(name)?;
             let (config, body, _raw) = {
                 let pipes = self.pipes.lock().await;
@@ -4777,6 +4794,7 @@ impl PipeManager {
                 }
                 running.insert(name.to_string(), handle);
             }
+            drop(lifecycle);
 
             // Defense-in-depth: check PID file (cross-process lock)
             if let Some(existing_pid) = read_pid_file(&self.pipes_dir, name) {
@@ -4816,7 +4834,19 @@ impl PipeManager {
                 active_preset_idx,
                 run_agent,
                 run_executor_config,
-            ) = if let Some(chat_config) = existing_chat_executor_config(&config) {
+            ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
+                (
+                    preset.model,
+                    preset.provider,
+                    preset.url,
+                    None,
+                    preset.prompt,
+                    None,
+                    None,
+                    workflow_mastra::AGENT.to_string(),
+                    None,
+                )
+            } else if let Some(chat_config) = existing_chat_executor_config(&config) {
                 (
                     "existing chat".to_string(),
                     None,
@@ -5048,6 +5078,7 @@ impl PipeManager {
                 self.api_port,
                 preset_prompt.as_deref(),
                 combined_context.as_deref(),
+                event_context.map(|event| (event.name.as_str(), &event.data)),
             );
             let shared_pid_for_kill = shared_pid.clone();
 
@@ -5092,7 +5123,7 @@ impl PipeManager {
                     warn!("failed to pre-configure pi provider: {}", e);
                 }
             }
-            if matches!(run_agent.as_str(), "pi" | "acp") {
+            if matches!(run_agent.as_str(), "pi" | "acp" | workflow_mastra::AGENT) {
                 pipe_token = setup_pipe_permissions(
                     &self.pipes_dir.join(name),
                     &config,
@@ -5116,26 +5147,11 @@ impl PipeManager {
             } else {
                 None
             };
-            // Tee the full agent event stream to a per-run trajectory file
-            // (model-training/eval export). Best-effort: None on IO failure.
-            let mut drain_trajectory = trajectory::TrajectoryWriter::create(
-                &self.pipes_dir,
-                &drain_pipe_name,
-                drain_exec_id,
-                &run_model,
-                &prompt,
-            );
             tokio::spawn(async move {
                 while let Some(line) = line_rx.recv().await {
-                    if let Some(ref mut tw) = drain_trajectory {
-                        tw.append_line(&line);
-                    }
                     if let Some(ref cb) = drain_on_output {
                         cb(&drain_pipe_name, drain_exec_id, history_enabled, &line);
                     }
-                }
-                if let Some(tw) = drain_trajectory.take() {
-                    tw.finish();
                 }
                 // Channel closed — pipe process exited. Emit a done sentinel.
                 if let Some(ref cb) = drain_on_output {
@@ -5175,9 +5191,7 @@ impl PipeManager {
                     Some(&pipe_system_prompt),
                     mcp_allowlist_arg(&mcp_server_allowlist),
                     // Owner tag: must match the frontend's pipeSessionId()
-                    // format (`pipe:<name>:<execId>`) so the owned-browser
-                    // sidebar shows navigations when the user is watching this
-                    // pipe.
+                    // format (`pipe:<name>:<execId>`) for source links.
                     Some(session_owner.as_str()),
                     run_executor_config.as_ref(),
                 ),
@@ -5435,6 +5449,7 @@ impl PipeManager {
     /// Enable or disable a pipe. Pausing an untouched bundled task only changes
     /// its device-local override, preserving its bundled identity and quota slot.
     pub async fn enable_pipe(&self, name: &str, enabled: bool) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
         validate_pipe_identifier(name)?;
         let pipe_md = self.pipes_dir.join(name).join("pipe.md");
         if !pipe_md.exists() {
@@ -5478,10 +5493,19 @@ impl PipeManager {
         };
 
         // Update in-memory
-        let mut pipes = self.pipes.lock().await;
-        if let Some(entry) = pipes.get_mut(name) {
-            entry.0.enabled = enabled;
-            entry.2 = new_content;
+        {
+            let mut pipes = self.pipes.lock().await;
+            if let Some(entry) = pipes.get_mut(name) {
+                entry.0.enabled = enabled;
+                entry.2 = new_content;
+            }
+        }
+
+        // Disabling is a lifecycle operation, not only a persisted setting.
+        // Request the stop after publishing the disabled state so a scheduler
+        // snapshot that was already due cannot admit another run.
+        if !enabled {
+            self.stop_pipe(name).await?;
         }
 
         info!(
@@ -6162,6 +6186,7 @@ impl PipeManager {
         let pipes = self.pipes.clone();
         let logs = self.logs.clone();
         let running = self.running.clone();
+        let lifecycle = self.lifecycle.clone();
         let running_execution_ids = self.running_execution_ids.clone();
         let executors = self.executors.clone();
         let pipes_dir = self.pipes_dir.clone();
@@ -6658,7 +6683,19 @@ impl PipeManager {
                         executor_config,
                         active_preset_id,
                         active_preset_idx,
-                    ) = if let Some(chat_config) = existing_chat_executor_config(config) {
+                    ) = if let Some(preset) = mastra_workflow_preset(config, &executors) {
+                        (
+                            preset.model,
+                            preset.provider,
+                            preset.url,
+                            None,
+                            preset.prompt,
+                            workflow_mastra::AGENT.to_string(),
+                            None,
+                            None,
+                            None,
+                        )
+                    } else if let Some(chat_config) = existing_chat_executor_config(config) {
                         (
                             "existing chat".to_string(),
                             None,
@@ -6881,15 +6918,25 @@ impl PipeManager {
                     // earlier queue/PID guards.
                     let shared_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let handle = ExecutionHandle::new(shared_pid.clone());
+                    let lifecycle_guard = lifecycle.lock().await;
+                    let still_enabled = pipes
+                        .lock()
+                        .await
+                        .get(name)
+                        .is_some_and(|(current, _, _)| current.enabled);
                     let claimed = {
                         let mut active = running.lock().await;
-                        if crate::background_work::is_suspended() || active.contains_key(name) {
+                        if !still_enabled
+                            || crate::background_work::is_suspended()
+                            || active.contains_key(name)
+                        {
                             false
                         } else {
                             active.insert(name.clone(), handle.clone());
                             true
                         }
                     };
+                    drop(lifecycle_guard);
                     if !claimed {
                         queued_or_running.lock().await.remove(name);
                         if let (Some((event, key)), Some(store)) = (&event_claim, store.as_ref()) {
@@ -6923,7 +6970,7 @@ impl PipeManager {
                             warn!("scheduler: failed to pre-configure pi provider: {}", e);
                         }
                     }
-                    if matches!(run_agent.as_str(), "pi" | "acp") {
+                    if matches!(run_agent.as_str(), "pi" | "acp" | workflow_mastra::AGENT) {
                         pipe_token = setup_pipe_permissions(
                             &pipes_dir.join(name),
                             config,
@@ -6966,6 +7013,9 @@ impl PipeManager {
                         api_port,
                         preset_prompt.as_deref(),
                         combined_context.as_deref(),
+                        event_triggered
+                            .get(name)
+                            .map(|event| (event.name.as_str(), &event.data)),
                     );
                     let pipe_name = name.clone();
                     let has_chat_destination = config.run_in.is_some();
@@ -7193,26 +7243,11 @@ impl PipeManager {
                         let sched_pipe_name = pipe_name.clone();
                         let sched_exec_id = exec_id.unwrap_or(0);
                         let sched_on_output = on_output.clone();
-                        // Tee the full agent event stream to a per-run
-                        // trajectory file (model-training/eval export).
-                        let mut sched_trajectory = trajectory::TrajectoryWriter::create(
-                            &pipes_dir_for_log,
-                            &sched_pipe_name,
-                            sched_exec_id,
-                            &model,
-                            &prompt,
-                        );
                         tokio::spawn(async move {
                             while let Some(line) = line_rx.recv().await {
-                                if let Some(ref mut tw) = sched_trajectory {
-                                    tw.append_line(&line);
-                                }
                                 if let Some(ref cb) = sched_on_output {
                                     cb(&sched_pipe_name, sched_exec_id, history_enabled, &line);
                                 }
-                            }
-                            if let Some(tw) = sched_trajectory.take() {
-                                tw.finish();
                             }
                             // Channel closed — pipe process exited. Emit a done sentinel.
                             if let Some(ref cb) = sched_on_output {
@@ -7684,7 +7719,7 @@ impl PipeManager {
             // can't stall the poll loop. API-poll sources (Slack/Notion) hit the
             // local proxy on api_base; the file source (Obsidian) ignores it.
             let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .timeout(connection_triggers::LOCAL_REQUEST_TIMEOUT)
                 .build()
                 .unwrap_or_default();
             // Learn when fired pipe runs finish so we can commit (or retry) the
@@ -7835,6 +7870,24 @@ impl PipeManager {
                         "migrated built-in pipe '{}' (fixed stale instructions)",
                         name
                     );
+                }
+            }
+        }
+
+        const RETIRED_WORKFLOW_PIPES: &[&str] = &[
+            "workflow-activity",
+            "workflow-patterns",
+            "workflow-procedures",
+            "workflow-timing",
+            "workflow-discovery",
+        ];
+        for name in RETIRED_WORKFLOW_PIPES {
+            let pipe_md = self.pipes_dir.join(name).join("pipe.md");
+            if let Ok(local) = std::fs::read_to_string(&pipe_md) {
+                if local.contains("\nenabled: true\n") {
+                    let disabled = local.replacen("\nenabled: true\n", "\nenabled: false\n", 1);
+                    atomic_write(&pipe_md, &disabled)?;
+                    info!("disabled retired legacy workflow pipe '{}'", name);
                 }
             }
         }
@@ -8035,6 +8088,7 @@ fn render_prompt_with_port(
     _api_port: u16,
     _system_prompt: Option<&str>,
     extra_context: Option<&str>,
+    event: Option<(&str, &serde_json::Value)>,
 ) -> String {
     let now = Local::now();
     let date = now.format("%Y-%m-%d").to_string();
@@ -8078,6 +8132,31 @@ Pipe name: {}
 
     if let Some(ctx) = extra_context {
         prompt.push_str(ctx);
+    }
+
+    let triggered_by_imap = event.is_some_and(|(name, data)| {
+        name == "connection_trigger" && data["context"]["app"].as_str() == Some("imap")
+    });
+    if triggered_by_imap {
+        prompt.push_str(
+            "\nThis run was triggered by IMAP. Read instance, filter.mailbox, and uid_validity from `./.trigger-context.json`. Use that account and mailbox. When uid_validity is present, pass it as a query parameter when fetching messages by UID. A null instance means the default inbox. If the API reports that UIDVALIDITY changed, these UIDs are stale and must not be fetched in the new generation.\n",
+        );
+    } else {
+        let imap_accounts: Vec<_> = config
+            .connections
+            .iter()
+            .filter_map(|connection| match connection.split_once(':') {
+                Some(("imap", instance)) => Some(Some(instance)),
+                None if connection == "imap" => Some(None),
+                _ => None,
+            })
+            .collect();
+        if !imap_accounts.is_empty() {
+            prompt.push_str(&format!(
+                "\nUse the task's selected IMAP instances for email reads (null means the default inbox): {}\n",
+                serde_json::json!(imap_accounts)
+            ));
+        }
     }
 
     prompt.push_str("\nDo the work described above now. Do NOT re-run this pipe via CLI.");
@@ -9550,6 +9629,77 @@ mod tests {
         }
         fn name(&self) -> &str {
             "source-context-test"
+        }
+    }
+
+    #[cfg(windows)]
+    struct WindowsLifecycleExecutor {
+        helper_pid_path: PathBuf,
+        parent_pid: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[cfg(windows)]
+    struct WindowsTestProcessGuard(Arc<std::sync::atomic::AtomicU32>);
+
+    #[cfg(windows)]
+    impl Drop for WindowsTestProcessGuard {
+        fn drop(&mut self) {
+            let pid = self.0.load(Ordering::SeqCst);
+            if pid != 0 {
+                let _ = crate::agents::pi::kill_process_group(pid);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[async_trait::async_trait]
+    impl AgentExecutor for WindowsLifecycleExecutor {
+        async fn run(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            _working_dir: &Path,
+            _provider: Option<&str>,
+            _provider_url: Option<&str>,
+            _provider_api_key: Option<&str>,
+            shared_pid: Option<SharedPid>,
+            _continue_session: bool,
+        ) -> Result<AgentOutput> {
+            let pid_path = self.helper_pid_path.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "$helper = Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru; Set-Content -LiteralPath '{pid_path}' -Value $helper.Id; Start-Sleep -Seconds 60"
+            );
+            let mut child = tokio::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .creation_flags(0x08000000 | 0x00004000)
+                .spawn()?;
+            let pid = child.id().expect("synthetic parent pid");
+            self.parent_pid.store(pid, Ordering::SeqCst);
+            if let Some(shared_pid) = shared_pid.as_ref() {
+                if crate::agents::install_spawned_pid(shared_pid, pid) {
+                    crate::agents::pi::kill_process_group(pid)?;
+                }
+            }
+            let status = child.wait().await?;
+            Ok(AgentOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                success: status.success(),
+                pid: Some(pid),
+            })
+        }
+
+        fn kill(&self, handle: &ExecutionHandle) -> Result<()> {
+            crate::agents::pi::kill_process_group(handle.current_pid())
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ensure_installed(&self) -> Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            "windows-lifecycle-test"
         }
     }
 
@@ -11561,6 +11711,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabling_pipe_requests_stop_before_pid_is_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let name = "disable-during-startup";
+        let pipe_dir = pipes_dir.join(name);
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        std::fs::write(
+            pipe_dir.join("pipe.md"),
+            "---\nenabled: true\nschedule: manual\nagent: mock\nmodel: test\n---\nSynthetic lifecycle test.\n",
+        )
+        .unwrap();
+
+        let manager = PipeManager::new(pipes_dir, HashMap::new(), None, 0);
+        manager.load_pipes().await.unwrap();
+        let shared_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handle = ExecutionHandle::new(shared_pid.clone());
+        manager
+            .running
+            .lock()
+            .await
+            .insert(name.to_string(), handle.clone());
+
+        manager.enable_pipe(name, false).await.unwrap();
+
+        assert!(handle.stop_requested.load(Ordering::SeqCst));
+        assert_eq!(shared_pid.load(Ordering::SeqCst), STOP_REQUESTED_PID);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn disabling_running_pipe_kills_its_helper_tree_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let name = "synthetic-running-pipe";
+        let pipe_dir = pipes_dir.join(name);
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        std::fs::write(
+            pipe_dir.join("pipe.md"),
+            "---\nenabled: true\nschedule: manual\nagent: synthetic\nmodel: fixture\n---\nNo network calls.\n",
+        )
+        .unwrap();
+
+        let helper_pid_path = temp.path().join("helper.pid");
+        let parent_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let _pipe_cleanup = WindowsTestProcessGuard(parent_pid.clone());
+        let executor = Arc::new(WindowsLifecycleExecutor {
+            helper_pid_path: helper_pid_path.clone(),
+            parent_pid: parent_pid.clone(),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("synthetic".into(), executor);
+        let manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+
+        let mut unrelated = tokio::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
+            .creation_flags(0x08000000 | 0x00004000)
+            .spawn()
+            .unwrap();
+        let unrelated_pid = unrelated.id().unwrap();
+        let _unrelated_cleanup =
+            WindowsTestProcessGuard(Arc::new(std::sync::atomic::AtomicU32::new(unrelated_pid)));
+
+        manager.start_pipe_background(name).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !helper_pid_path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("synthetic helper did not start");
+        let helper_pid: u32 = std::fs::read_to_string(&helper_pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let parent_pid = manager.running.lock().await[name].current_pid();
+        assert!(is_process_alive(parent_pid));
+        assert!(is_process_alive(helper_pid));
+
+        manager.enable_pipe(name, false).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while is_process_alive(parent_pid) || is_process_alive(helper_pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("disabled pipe left its parent or helper running");
+        assert!(
+            is_process_alive(unrelated_pid),
+            "disabling one pipe killed an unrelated process"
+        );
+
+        unrelated.kill().await.unwrap();
+        let _ = unrelated.wait().await;
+    }
+
+    #[tokio::test]
     async fn stop_notification_covers_pending_and_waiting_stops() {
         for stop_first in [true, false] {
             let handle = ExecutionHandle::new(Arc::new(std::sync::atomic::AtomicU32::new(0)));
@@ -11623,11 +11876,16 @@ mod tests {
             .collect();
         let mut completed =
             screenpipe_events::subscribe_to_event::<serde_json::Value>("pipe_completed:queued-1");
-        for (name, _) in &queued {
-            assert_eq!(
-                manager.stop_pipe(name).await.unwrap(),
-                PipeStopStatus::StopPending
-            );
+        for (index, (name, handle)) in queued.iter().enumerate() {
+            if index == 0 {
+                manager.enable_pipe(name, false).await.unwrap();
+                assert!(handle.stop_requested.load(Ordering::SeqCst));
+            } else {
+                assert_eq!(
+                    manager.stop_pipe(name).await.unwrap(),
+                    PipeStopStatus::StopPending
+                );
+            }
         }
         // The first executor deliberately retains its permit. All cancelled
         // followers must disappear without entering that executor at all.
@@ -13654,7 +13912,7 @@ Run the scheduled task.
 
     #[test]
     fn test_render_prompt_uses_port() {
-        // render_prompt_with_port is the *user* prompt (time context only).
+        // render_prompt_with_port supplies per-run context for the user prompt.
         // Port / body / system_prompt are handled by render_pipe_system_prompt.
         let config = PipeConfig {
             name: "test".to_string(),
@@ -13681,7 +13939,7 @@ Run the scheduled task.
             artifacts: vec![],
             trigger: None,
         };
-        let prompt = render_prompt_with_port(&config, "body text", 3031, None, None);
+        let prompt = render_prompt_with_port(&config, "body text", 3031, None, None, None);
         assert!(prompt.contains("Execution budget: 600 seconds."));
         let timestamp = prompt
             .lines()
@@ -13699,7 +13957,7 @@ Run the scheduled task.
             ..config.clone()
         };
         assert!(
-            render_prompt_with_port(&shorter, "body text", 3031, None, None)
+            render_prompt_with_port(&shorter, "body text", 3031, None, None, None)
                 .contains("Execution budget: 90 seconds.")
         );
         // User prompt contains a default lookback and the "Execute" instruction.
@@ -13714,6 +13972,25 @@ Run the scheduled task.
         assert!(!sys.contains("http://localhost:3030"));
         assert!(sys.contains("body text"));
 
+        let imap = PipeConfig {
+            connections: vec!["imap:work".into(), "imap".into(), "slack".into()],
+            ..config.clone()
+        };
+        let prompt = render_prompt_with_port(&imap, "", 3031, None, None, None);
+        assert!(prompt.contains("selected IMAP instances"));
+        assert!(prompt.contains(r#"["work",null]"#));
+        let event = serde_json::json!({"context": {"app": "imap", "instance": "personal"}});
+        let prompt = render_prompt_with_port(
+            &imap,
+            "",
+            3031,
+            None,
+            None,
+            Some(("connection_trigger", &event)),
+        );
+        assert!(prompt.contains("This run was triggered by IMAP"));
+        assert!(!prompt.contains("selected IMAP instances"));
+
         // Every workflow stage must resume its pipeline window, including
         // manual retries after more than the default eight-hour lookback.
         for task in crate::workflows::pipeline::TASKS {
@@ -13723,7 +14000,7 @@ Run the scheduled task.
                     schedule: schedule.to_string(),
                     ..config.clone()
                 };
-                let prompt = render_prompt_with_port(&config, "body text", 3031, None, None);
+                let prompt = render_prompt_with_port(&config, "body text", 3031, None, None, None);
                 assert!(prompt.contains("/workflows/pipeline"));
                 assert!(
                     !prompt.contains("screenpipe-api"),

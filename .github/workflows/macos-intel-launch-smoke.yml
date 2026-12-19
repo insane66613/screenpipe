@@ -72,11 +72,15 @@ on:
       - ".github/scripts/macos/**"
       - ".github/workflows/macos-intel-launch-smoke.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: *paths
 
 concurrency:
   group: macos-intel-launch-smoke-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   GIT_LFS_SKIP_SMUDGE: 1
@@ -87,6 +91,7 @@ env:
 
 jobs:
   launch-smoke:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Launch screenpipe-app on Intel macOS
     # GitHub retired macos-13 (the old Intel image) in Dec 2025 — a job
     # pinned to it just hangs "queued" for 24h with no runner and gets
@@ -94,12 +99,10 @@ jobs:
     # macos-15-intel is the current — and per actions/runner-images#13027,
     # final — hosted x86_64 macOS image, supported into 2027.
     runs-on: macos-15-intel
-    # Measured cold (no sccache/rust-cache/sidecar-cache warm yet): the Rust
-    # build alone didn't finish in 60min on this runner tier (screenpipe-audio
-    # links whisper.cpp/llama.cpp, which is slow to compile from scratch).
-    # Caches populate as this job runs repeatedly, so later runs should be
-    # much faster than this budget suggests.
-    timeout-minutes: 120
+    # A cold run reached final app compilation at the 120-minute job limit.
+    # The measured CoreAudio, process churn and launch checks need another
+    # 45 minutes after the build, plus time to persist the CI caches.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 

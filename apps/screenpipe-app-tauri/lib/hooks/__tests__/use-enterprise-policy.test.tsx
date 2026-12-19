@@ -248,20 +248,18 @@ describe("enterprise policy runtime manual activation", () => {
     vi.useRealTimers();
   });
 
-  it.each([
-    [undefined, true],
-    [{}, true],
-    [{ parsed: true }, true],
-    [{ parsed: false }, false],
-  ])("pushes the parsed-data default to native sync while preserving %j", async (streams, expected) => {
+  it("delegates device side effects to native authorization without racing native settings", async () => {
     mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
-    mockEnterpriseApi({ policy: { syncStreams: streams } });
+    mockEnterpriseApi({ policy: { syncStreams: { parsed: false }, lockedSettings: { disableAudio: "true" } } });
     const hook = await renderEnterprisePolicy();
-    await waitFor(() => {
-      expect(mocks.commands.setSyncStreams).toHaveBeenCalledWith(
-        true, expected, true, true, true, true, "off", "off",
-      );
-    });
+    await waitFor(() => expect(hook.result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(mocks.commands.setEnterpriseRecordingAuthorized).toHaveBeenCalledWith(true, "license_key", KEY);
+    expect(mocks.commands.setSyncStreams).not.toHaveBeenCalled();
+    expect(mocks.commands.setEnterprisePolicy).not.toHaveBeenCalled();
+    expect(mocks.syncManagedPipes).not.toHaveBeenCalled();
+    expect(mocks.commands.syncManagedTeamSkills).not.toHaveBeenCalled();
+    expect(mocks.commands.saveEnterpriseTeamConfig).not.toHaveBeenCalled();
+    expect(mocks.store.set).not.toHaveBeenCalled();
     hook.unmount();
   });
 
@@ -290,12 +288,12 @@ describe("enterprise policy runtime manual activation", () => {
     );
     expect(mocks.commands.getEnterpriseLicenseKey).toHaveBeenCalledTimes(1);
     expect(policyCalls).toHaveLength(1);
-    expect(mocks.syncManagedPipes).toHaveBeenCalledTimes(1);
+    expect(mocks.syncManagedPipes).not.toHaveBeenCalled();
 
     view.unmount();
   });
 
-  it("installs an explicitly returned organization skill in local AI agents", async () => {
+  it("renders returned organization skills while native policy owns installation", async () => {
     mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
     const managedSkills = [
       {
@@ -330,12 +328,8 @@ describe("enterprise policy runtime manual activation", () => {
     const { result } = await renderEnterprisePolicy();
 
     await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
-    await waitFor(() =>
-      expect(mocks.commands.syncManagedTeamSkills).toHaveBeenCalledWith(
-        managedSkills,
-        true,
-      ),
-    );
+    expect(result.current.policy.managedSkills).toEqual(managedSkills);
+    expect(mocks.commands.syncManagedTeamSkills).not.toHaveBeenCalled();
   });
 
   it("preserves installed organization skills when the policy field is omitted", async () => {
@@ -406,6 +400,19 @@ describe("enterprise policy runtime manual activation", () => {
     );
   });
 
+  it("locks background search off without stopping ongoing recording", async () => {
+    mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
+    mockEnterpriseApi({
+      policy: { lockedSettings: { keepSearchAvailableAfterQuit: "false" } },
+    });
+
+    const { result } = await renderEnterprisePolicy();
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(result.current.isSettingLocked("keepSearchAvailableAfterQuit")).toBe(true);
+    expect(result.current.getManagedValue("keepSearchAvailableAfterQuit")).toBe("false");
+    expect(mocks.commands.stopScreenpipe).not.toHaveBeenCalled();
+  });
+
   it("shows explicit startup enforcement while Rust owns the settings write", async () => {
     mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
     Object.assign(mocks.settings, { autoStartEnabled: false });
@@ -415,12 +422,8 @@ describe("enterprise policy runtime manual activation", () => {
 
     const { result } = await renderEnterprisePolicy();
 
-    await waitFor(() =>
-      expect(mocks.commands.setEnterprisePolicy).toHaveBeenCalledWith(
-        ["referral", "autoStartEnabled"],
-        true,
-      ),
-    );
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(mocks.commands.setEnterprisePolicy).not.toHaveBeenCalled();
     expect(result.current.isSettingLocked("autoStartEnabled")).toBe(true);
     expect(result.current.getManagedValue("autoStartEnabled")).toBe("true");
     expect(mocks.settings.autoStartEnabled).toBe(false);
@@ -440,12 +443,8 @@ describe("enterprise policy runtime manual activation", () => {
 
     const { result } = await renderEnterprisePolicy();
 
-    await waitFor(() =>
-      expect(mocks.commands.setEnterprisePolicy).toHaveBeenCalledWith(
-        ["referral", "autoStartEnabled"],
-        false,
-      ),
-    );
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(mocks.commands.setEnterprisePolicy).not.toHaveBeenCalled();
     expect(result.current.isSettingLocked("autoStartEnabled")).toBe(false);
     expect(result.current.getManagedValue("autoStartEnabled")).toBeUndefined();
     expect(mocks.settings.autoStartEnabled).toBe(false);
@@ -462,12 +461,8 @@ describe("enterprise policy runtime manual activation", () => {
 
     const { result } = await renderEnterprisePolicy();
 
-    await waitFor(() =>
-      expect(mocks.commands.setEnterprisePolicy).toHaveBeenCalledWith(
-        ["referral", "autoStartEnabled"],
-        false,
-      ),
-    );
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(mocks.commands.setEnterprisePolicy).not.toHaveBeenCalled();
     expect(result.current.isSettingLocked("autoStartEnabled")).toBe(false);
     expect(result.current.getManagedValue("autoStartEnabled")).toBeUndefined();
     expect(mocks.settings.autoStartEnabled).toBe(false);
@@ -484,12 +479,8 @@ describe("enterprise policy runtime manual activation", () => {
 
     const { result } = await renderEnterprisePolicy();
 
-    await waitFor(() =>
-      expect(mocks.commands.setEnterprisePolicy).toHaveBeenCalledWith(
-        ["referral"],
-        false,
-      ),
-    );
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(mocks.commands.setEnterprisePolicy).not.toHaveBeenCalled();
     expect(result.current.isSettingLocked("autoStartEnabled")).toBe(false);
     expect(result.current.getManagedValue("autoStartEnabled")).toBeUndefined();
     expect(mocks.settings.autoStartEnabled).toBe(false);
@@ -705,6 +696,91 @@ describe("enterprise policy runtime manual activation", () => {
     );
   });
 
+  it("retries a superseded native grant during workspace sign-in", async () => {
+    Object.assign(mocks.settings, { user: { token: "account-token" } });
+    mockEnterpriseApi({});
+    mocks.commands.setEnterpriseRecordingAuthorized.mockResolvedValueOnce({
+      status: "error",
+      error: "enterprise_policy_refresh_superseded",
+    } as never);
+
+    const { result } = await renderEnterprisePolicy();
+
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(result.current.authenticationError).toBeNull();
+    expect(mocks.commands.setEnterpriseRecordingAuthorized.mock.calls).toEqual([
+      [true, "account", "account-token"],
+      [true, "account", "account-token"],
+    ]);
+  });
+
+  it("recovers a verified account after a temporary native heartbeat failure", async () => {
+    vi.useFakeTimers();
+    Object.assign(mocks.settings, { user: { token: "account-token" } });
+    mockEnterpriseApi({});
+    mocks.commands.setEnterpriseRecordingAuthorized.mockResolvedValueOnce({
+      status: "error",
+      error: "enterprise heartbeat is unavailable: heartbeat HTTP 503",
+    } as never);
+
+    const { result } = await renderEnterprisePolicy();
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_RETRY_DELAY_MS + 1); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(true);
+    expect(mocks.commands.setEnterpriseRecordingAuthorized.mock.calls).toEqual([
+      [true, "account", "account-token"],
+      [true, "account", "account-token"],
+    ]);
+  });
+
+  it("lets a verified employee recheck enrollment using the same account", async () => {
+    Object.assign(mocks.settings, { user: { token: "account-token" } });
+    mockEnterpriseApi({});
+    mocks.commands.setEnterpriseRecordingAuthorized.mockResolvedValueOnce({
+      status: "error",
+      error: "enterprise enrollment was rejected",
+    } as never);
+
+    const { result } = await renderEnterprisePolicy();
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+    expect(result.current.retryRecordingAuthorization).toBeTypeOf("function");
+    await act(async () => { await result.current.retryRecordingAuthorization?.(); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(true);
+    expect(result.current.retryRecordingAuthorization).toBeNull();
+  });
+
+  it("keeps trying the signed-in account when a manual retry also times out", async () => {
+    vi.useFakeTimers();
+    mocks.settings.user = { token: "account-token" };
+    mockEnterpriseApi({ policyStatus: 503 });
+    const { result, unmount } = await renderEnterprisePolicy();
+    expect(result.current.retryRecordingAuthorization).toBeTypeOf("function");
+    await act(async () => { await result.current.retryRecordingAuthorization?.(); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+
+    mockEnterpriseApi({});
+    await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_RETRY_DELAY_MS + 1); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(true);
+    expect(mocks.commands.setEnterpriseRecordingAuthorized)
+      .toHaveBeenCalledWith(true, "account", "account-token");
+    unmount();
+  });
+
+  it("does not retry a native seat rejection", async () => {
+    Object.assign(mocks.settings, { user: { token: "account-token" } });
+    mockEnterpriseApi({});
+    mocks.commands.setEnterpriseRecordingAuthorized.mockResolvedValueOnce({
+      status: "error",
+      error: "enterprise enrollment was rejected",
+    } as never);
+
+    const { result } = await renderEnterprisePolicy();
+
+    await waitFor(() => expect(result.current.authenticationError).toMatch(/recording could not be enabled/));
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+    expect(mocks.commands.setEnterpriseRecordingAuthorized).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects a signed-in account when the API denies membership", async () => {
     Object.assign(mocks.settings, { user: { token: "unrelated-token" } });
     mockEnterpriseApi({ policyStatus: 401 });
@@ -719,6 +795,19 @@ describe("enterprise policy runtime manual activation", () => {
       null,
       null,
     );
+  });
+
+  it("keeps personal exclusions editable while allowlists stay locked", async () => {
+    mockEnterpriseApi({ policy: { lockedSettings: {
+      ignoredWindows: ["Payroll"], ignoredUrls: ["hr.example"], includedWindows: ["Browser"],
+    } } });
+    const { result } = await renderEnterprisePolicy();
+    await act(async () => { await result.current.submitLicenseKey(KEY); });
+    await waitFor(() => expect(result.current.isSettingLocked("includedWindows")).toBe(true));
+    for (const key of ["ignoredWindows", "ignoredUrls"]) {
+      expect(result.current.isSettingLocked(key)).toBe(false);
+      expect(result.current.isSectionHidden(key)).toBe(false);
+    }
   });
 
   it("leaves managed recording writes and restarts to the native process", async () => {
@@ -1032,7 +1121,7 @@ describe("enterprise policy runtime manual activation", () => {
     expect(heartbeatCall?.[1]?.connectTimeout).toBe(10_000);
   });
 
-  it.each(["store open", "settings read", "AI preset write", "AI preset save", "install metadata", "app update save"])(
+  it.each(["store open", "settings read", "install metadata"])(
     "finishes enterprise verification when %s never returns",
     async (stage) => {
       vi.useFakeTimers();
@@ -1042,13 +1131,8 @@ describe("enterprise policy runtime manual activation", () => {
       const pending = new Promise<never>(() => {});
       if (stage === "store open") vi.mocked(getStore).mockReturnValueOnce(pending);
       if (stage === "settings read") mocks.store.get.mockReturnValueOnce(pending);
-      if (stage === "AI preset write") mocks.store.set.mockReturnValueOnce(pending);
-      if (stage === "AI preset save") mocks.store.save.mockReturnValueOnce(pending);
       if (stage === "install metadata") {
         mocks.commands.getEnterpriseInstallMetadata.mockReturnValueOnce(pending);
-      }
-      if (stage === "app update save") {
-        mocks.store.save.mockResolvedValueOnce(undefined).mockReturnValueOnce(pending);
       }
 
       const { result, unmount } = await renderEnterprisePolicy();
@@ -1130,6 +1214,29 @@ describe("enterprise policy runtime manual activation", () => {
     await waitFor(() => expect(result.current.authenticationState).toBe("license_key"));
     expect(result.current.authenticationError).toContain("could not verify enterprise access");
   });
+
+  it.each(["account", "license_key"] as const)(
+    "recovers a saved %s after the outage outlasts the fast retries",
+    async (type) => {
+      vi.useFakeTimers();
+      const credential = type === "account" ? "account-token" : KEY;
+      if (type === "account") mocks.settings.user = { token: credential };
+      else mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
+      mockEnterpriseApi({ policyStatus: 503 });
+      const { result, unmount } = await renderEnterprisePolicy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_001); });
+      expect(result.current.isEnterpriseAuthenticated).toBe(false);
+      expect(mocks.commands.setEnterpriseRecordingAuthorized)
+        .not.toHaveBeenCalledWith(true, type, credential);
+
+      mockEnterpriseApi({});
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+      expect(result.current.isEnterpriseAuthenticated).toBe(true);
+      expect(mocks.commands.setEnterpriseRecordingAuthorized)
+        .toHaveBeenCalledWith(true, type, credential);
+      unmount();
+    },
+  );
 
   it("retries the initial check in the background and clears the prompt when the control plane answers", async () => {
     vi.useFakeTimers();

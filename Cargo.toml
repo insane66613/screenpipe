@@ -11,11 +11,14 @@ exclude = [
     "crates/screenpipe-rfdetr-mlx",
     "packages/sdk",
     ".github/ci/ort-smoke",
+    "third-party/reqwest-0.12.28",
+    "third-party/reqwest-0.13.4",
+    "third-party/proxyres-1.5.7",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.58"
+version = "0.4.61"
 authors = ["louis030195 <hi@louis030195.com>"]
 description = ""
 repository = "https://github.com/screenpipe/screenpipe"
@@ -138,8 +141,6 @@ hound = "3.5"
 audiopipe = { git = "https://github.com/EzraEllette/audiopipe.git", rev = "eb660d74867a6492ebf68ad4798bdc74d3902fd7", default-features = false }
 mlx-rs = "0.25"
 
-# Privacy filter enclave attestation (shared by engine + redact)
-tinfoil = { git = "https://github.com/tinfoilsh/tinfoil-rs", rev = "82143d767b540195dea265df0b01c4b4fc93c424" }
 
 # Cache
 moka = { version = "0.12", features = ["future"] }
@@ -163,6 +164,10 @@ uiautomation = "0.16.1"
 
 
 [patch.crates-io]
+proxyres = { path = "third-party/proxyres-1.5.7" }
+# Both reqwest series use the same Windows PAC/WPAD resolver.
+reqwest-012 = { package = "reqwest", path = "third-party/reqwest-0.12.28" }
+reqwest-013 = { package = "reqwest", path = "third-party/reqwest-0.13.4" }
 # enables chinese mirror (hf is banned in china) and rustls-tls
 hf-hub = { git = "https://github.com/neo773/hf-hub", rev = "437dcf4049233f4a0e0cfc4e1c1dbf5ed2c57760" }
 

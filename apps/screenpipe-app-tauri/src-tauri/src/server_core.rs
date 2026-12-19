@@ -26,6 +26,7 @@ use screenpipe_engine::{
     start_power_manager_with_pref, start_sleep_monitor, RecordingConfig, ResourceTelemetryReporter,
     SCServer,
 };
+use tauri::Manager;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
@@ -338,9 +339,6 @@ impl ServerCore {
         chat_destination: Option<
             screenpipe_core::agents::chat_destination::ChatDestinationDispatch,
         >,
-        owned_browser: Option<
-            std::sync::Arc<screenpipe_connect::connections::browser::OwnedBrowser>,
-        >,
         // App-scoped cloud-token handle. Outlives Server (which is recreated
         // on every recording restart) so a token pushed via `set_cloud_token`
         // survives capture toggles and is automatically picked up by the next
@@ -349,7 +347,7 @@ impl ServerCore {
         // PiExecutor, the Tauri command writer) share one storage cell.
         cloud_token_handle: std::sync::Arc<arc_swap::ArcSwap<Option<String>>>,
         history_access: screenpipe_engine::history_access::HistoryAccessPolicy,
-        workflow_catalog_dir: Option<std::path::PathBuf>,
+        app: &tauri::AppHandle,
         runtime_lifetime: tokio::sync::oneshot::Sender<()>,
     ) -> Result<Self, String> {
         screenpipe_engine::meeting_watcher::set_capture_stopped(true);
@@ -397,6 +395,13 @@ impl ServerCore {
             message
         })?;
 
+        // Recovery and fresh hybrid initialization happen before the database
+        // opens, and fresh initialization can take minutes on slower devices.
+        crate::health::set_boot_phase(
+            "migrating_database",
+            Some("updating database — this may take several minutes on large installs"),
+        );
+
         screenpipe_db::storage::recover_interrupted_compaction(
             &local_data_dir,
             config.db_config.clone(),
@@ -422,10 +427,6 @@ impl ServerCore {
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .into_owned();
-        crate::health::set_boot_phase(
-            "migrating_database",
-            Some("updating database — this may take several minutes on large installs"),
-        );
 
         // DB init with bounded retry on lock contention.
         //
@@ -626,7 +627,7 @@ impl ServerCore {
         let audio_manager = Arc::new(audio_manager);
 
         // --- Shared state ---
-        let vision_metrics = Arc::new(screenpipe_screen::PipelineMetrics::new());
+        let vision_metrics = app.state::<crate::recording::RecordingState>().vision_metrics.clone();
 
         let initial_power_pref = config
             .power_mode
@@ -651,7 +652,7 @@ impl ServerCore {
         let resource_reporter = ResourceTelemetryReporter::new(config.analytics_enabled);
         resource_reporter.start_monitoring(
             Duration::from_secs(30),
-            Some(screenpipe_engine::telemetry_reporting::DESKTOP_DIAGNOSTIC_REPORT_INTERVAL),
+            Some(screenpipe_engine::telemetry_reporting::RESOURCE_DIAGNOSTIC_REPORT_INTERVAL),
         );
         start_sleep_monitor();
 
@@ -670,7 +671,11 @@ impl ServerCore {
         server.diagnostic_shutdown = diagnostic_shutdown.clone();
         server.diagnostic_report_interval =
             screenpipe_engine::telemetry_reporting::DESKTOP_DIAGNOSTIC_REPORT_INTERVAL;
-        server.workflow_catalog_dir = workflow_catalog_dir;
+        server.workflow_catalog_dir = app
+            .path()
+            .app_local_data_dir()
+            .ok()
+            .map(|dir| dir.join("workflows"));
         server.vision_metrics = vision_metrics.clone();
         server.audio_metrics = audio_manager.metrics.clone();
         server.hot_frame_cache = Some(hot_frame_cache.clone());
@@ -705,7 +710,6 @@ impl ServerCore {
                 }
             }
         }
-        server.owned_browser = owned_browser;
 
         // Handles to the background schedulers created below, kept on Self so
         // `shutdown()` can stop them (they hold DB / secret-pool references).
@@ -847,6 +851,23 @@ impl ServerCore {
             pipe_store,
             config.port,
         );
+        let runner_asset = "assets/workflow-mastra-runner.js";
+        let runner = app
+            .path()
+            .resolve(runner_asset, tauri::path::BaseDirectory::Resource);
+        // An unbundled native development build uses the same generated asset.
+        #[cfg(debug_assertions)]
+        let runner = runner.map(|path| {
+            if path.is_file() {
+                path
+            } else {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(runner_asset)
+            }
+        });
+        match runner {
+            Ok(path) => pipe_manager.set_bundled_workflow_runner(path),
+            Err(error) => warn!("could not resolve bundled Mastra workflow runner: {error}"),
+        }
         pipe_manager
             .set_scheduler_run_guard(Arc::new(|| crate::headless::scheduled_pipe_skip_reason()));
         pipe_manager.set_max_non_template_pipes(config.max_non_template_pipes);
@@ -1186,25 +1207,17 @@ impl ServerCore {
         // The single `pii_backend` config flag selects the inner
         // adapter for BOTH modalities:
         //   - "local"   → on-device ONNX models for both text and image
-        //   - "tinfoil" → confidential-compute enclave (H200) for both
+        //   - "nitro" → attested AWS Nitro enclave for both
         let backend = config.pii_backend.as_str();
-        let use_tinfoil = matches!(backend, "tinfoil" | "cloud" | "enclave");
+        let use_nitro = screenpipe_redact::adapters::nitro::is_cloud_backend(backend);
 
         // User-selected redaction classes (the `piiRedactionLabels`
         // setting, default ["secret"]). Local adapters return spans and
         // we filter client-side via the text/image policies built from
-        // this list; the tinfoil adapters forward the raw list so the
+        // this list; the nitro adapters forward the raw list so the
         // enclave filters server-side. `secret` is always included
         // regardless (see screenpipe_redact::parse_allow_list).
         let pii_labels = config.pii_redaction_labels.clone();
-
-        // Cloud Clerk JWT — same token used for the cloud transcription
-        // bearer (see line 96). Tinfoil's enclave is on the screenpipe
-        // cloud auth boundary, so the user's signed-in token is what
-        // authenticates redactor requests. Without this the worker logs
-        // "no api key — requests will be un-authenticated" on every
-        // restart even when the user is signed in.
-        let tinfoil_api_key = config.user_id.clone().filter(|s| !s.is_empty());
 
         // One shutdown signal, shared across both worker spawn paths and
         // stored on Self for `shutdown()` to fire on app quit.
@@ -1249,9 +1262,9 @@ impl ServerCore {
         }
 
         if config.async_pii_redaction {
+            use screenpipe_redact::adapters::nitro::{NitroConfig, NitroRedactor};
             use screenpipe_redact::adapters::onnx::{OnnxConfig, OnnxRedactor};
             use screenpipe_redact::adapters::opf::{OpfAdapter, OpfConfig};
-            use screenpipe_redact::adapters::tinfoil::{TinfoilConfig, TinfoilRedactor};
             use screenpipe_redact::pipeline::{Pipeline, PipelineConfig};
             use screenpipe_redact::worker::{Worker, WorkerConfig, ALL_TARGET_TABLES};
             use screenpipe_redact::Pseudonymizer;
@@ -1261,7 +1274,7 @@ impl ServerCore {
             // Consistent-pseudonym tokens (issue #4206), opt-in. Loads (or
             // creates on first run) the per-install key under the data dir.
             // On any IO error we log and fall back to static `[LABEL]`
-            // tags. No effect on the tinfoil backend (span-less output).
+            // tags. No effect on the nitro backend (span-less output).
             let pseudonymizer: Option<Arc<Pseudonymizer>> = if config.pii_redaction_pseudonyms {
                 match Pseudonymizer::load_or_create(&config.data_dir) {
                     Ok(p) => {
@@ -1286,7 +1299,7 @@ impl ServerCore {
             //                 huggingface.co/screenpipe/pii-text-redactor
             //                 in the background; until the download
             //                 finishes the worker runs regex-only.
-            //   - "tinfoil" → Tinfoil confidential-compute enclave.
+            //   - "nitro" → Nitro confidential-compute enclave.
             //
             // The worker is destructive-only: it overwrites the source
             // columns (`text` / `transcription` / `text_content` /
@@ -1294,17 +1307,15 @@ impl ServerCore {
             // `*_redacted_at`. That's what the user-facing "AI PII
             // removal" toggle means. The 20260507 migration drops the
             // dead duplicate columns the old non-destructive mode used.
-            if use_tinfoil {
-                let ai: Arc<dyn Redactor> = Arc::new(TinfoilRedactor::new(TinfoilConfig {
-                    api_key: tinfoil_api_key.clone(),
+            if use_nitro {
+                let ai: Arc<dyn Redactor> = Arc::new(NitroRedactor::new(NitroConfig {
                     labels: pii_labels.clone(),
                     ..Default::default()
                 }));
                 info!(
                     model = ai.name(),
                     version = ai.version(),
-                    has_api_key = tinfoil_api_key.is_some(),
-                    "starting async text-PII reconciliation worker (backend=tinfoil)"
+                    "starting async text-PII reconciliation worker (backend=nitro)"
                 );
                 let pipeline = Pipeline::regex_then_ai(
                     ai,
@@ -1315,6 +1326,7 @@ impl ServerCore {
                 )
                 .with_pseudonyms(pseudonymizer.clone());
                 let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
+                screenpipe_engine::privacy_filter::set_global_local_redactor(None);
                 let cfg = WorkerConfig {
                     tables: ALL_TARGET_TABLES.to_vec(),
                     ..Default::default()
@@ -1402,7 +1414,7 @@ impl ServerCore {
                                     warn!(
                                         "couldn't load OPF redactor either ({e}); running \
                                          text-PII worker in regex-only mode. Switch backend \
-                                         to 'tinfoil' in Settings → Privacy → AI PII removal \
+                                         to Cloud in Settings → Privacy → AI PII removal \
                                          to use the cloud enclave instead."
                                     );
                                     Pipeline::regex_only_with_policy(policy.clone())
@@ -1412,7 +1424,12 @@ impl ServerCore {
                     };
                     // Opt-in pseudonym tokens (no-op when None).
                     let pipeline = pipeline.with_pseudonyms(pseudonymizer);
+                    let search_filter_arc =
+                        Arc::new(pipeline.with_all_pii_policy()) as Arc<dyn Redactor>;
                     let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
+                    screenpipe_engine::privacy_filter::set_global_local_redactor(Some(
+                        search_filter_arc,
+                    ));
                     let cfg = WorkerConfig {
                         // Keep 16 as the throughput ceiling. The worker starts
                         // each table at four rows and adapts toward a 250 ms
@@ -1431,27 +1448,23 @@ impl ServerCore {
         }
 
         if config.async_image_pii_redaction {
+            use screenpipe_redact::adapters::nitro_image::{NitroImageConfig, NitroImageRedactor};
             use screenpipe_redact::adapters::rfdetr::{RfdetrConfig, RfdetrRedactor};
-            use screenpipe_redact::adapters::tinfoil_image::{
-                TinfoilImageConfig, TinfoilImageRedactor,
-            };
             use screenpipe_redact::image::worker::{ImageWorker, ImageWorkerConfig};
             use screenpipe_redact::ImageRedactionPolicy;
             use screenpipe_redact::ImageRedactor;
 
             let pool = db.pool.clone();
             let writer = db.coordinated_writer();
-            if use_tinfoil {
-                let detector = Arc::new(TinfoilImageRedactor::new(TinfoilImageConfig {
-                    api_key: tinfoil_api_key.clone(),
+            if use_nitro {
+                let detector = Arc::new(NitroImageRedactor::new(NitroImageConfig {
                     labels: pii_labels.clone(),
                     ..Default::default()
                 })) as Arc<dyn ImageRedactor>;
                 info!(
                     model = detector.name(),
                     version = detector.version(),
-                    has_api_key = tinfoil_api_key.is_some(),
-                    "starting async image-PII worker (backend=tinfoil)"
+                    "starting async image-PII worker (backend=nitro)"
                 );
                 let _ = ImageWorker::new_with_writer(
                     pool,
@@ -1466,11 +1479,11 @@ impl ServerCore {
                 .with_database_error_hook(redact_database_error_hook.clone())
                 .spawn_with_shutdown(redact_shutdown.clone());
             } else {
-                // Local mode: rfdetr ONNX. First-run downloads ~108 MB
-                // from huggingface.co/screenpipe/pii-image-redactor and
-                // verifies SHA-256 before landing in ~/.screenpipe/models/.
-                // The concrete model name + version are logged once it
-                // loads, so they never drift on a model bump.
+                // Local mode: V5 rfdetr_v130a + pii_role_fusion_v4 ONNX.
+                // First-run downloads ~36.8 MiB HTTP gzip from the pinned
+                // public mirror and verifies SHA-256 before atomic rename
+                // into ~/.screenpipe/models/. The concrete model name +
+                // version are logged once loaded.
                 let shutdown = redact_shutdown.clone();
                 let image_release_db = Arc::clone(&db);
                 let labels = pii_labels.clone();
@@ -1504,7 +1517,7 @@ impl ServerCore {
                         Err(e) => {
                             warn!(
                                 "image-PII (local) enabled but couldn't load local rfdetr image \
-                                 model; skipping: {e}. switch to backend=tinfoil in Settings to \
+                                 model; skipping: {e}. switch to Cloud in Settings to \
                                  use the cloud enclave instead."
                             );
                         }

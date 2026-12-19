@@ -2,16 +2,22 @@
 // https://screenpipe.com
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localFetch } from "@/lib/api";
-import { WORKFLOW_TASKS, latestWorkflowJob, disableWorkflowTasks, stopWorkflowJob, ensureWorkflowTask, enableWorkflowTask, loadWorkflowTaskSetup, getWorkflowJob, startWorkflowJob, saveWorkflowCorrections, saveWorkflowFeedback, saveWorkflowAnswers, loadScheduledCatalog } from "./scheduled-discovery";
+import { commands } from "@/lib/utils/tauri";
+import { WORKFLOW_TASKS } from "./task-names";
+import { latestWorkflowJob, disableWorkflowTasks, stopWorkflowJob, ensureWorkflowTask, enableWorkflowTask, loadWorkflowTaskSetup, getWorkflowJob, startWorkflowJob, saveWorkflowCorrections, saveWorkflowFeedback, saveWorkflowAnswers, loadScheduledCatalog } from "./scheduled-discovery";
 import { fixtureWorkflowAnalysis } from "@screenpipe/workflows-ui/fixture";
 vi.mock("@/lib/api", () => ({localFetch:vi.fn()}));
+vi.mock("@/lib/utils/tauri", () => ({ commands: { getBootPhase: vi.fn() } }));
 vi.mock("@/lib/workflows/rollout", () => ({requireWorkflowsRollout:vi.fn(),syncWorkflowsRollout:vi.fn().mockResolvedValue(undefined)}));
 const fetchMock = vi.mocked(localFetch);
 const response = (data:unknown,status=200) => new Response(JSON.stringify(data),{status});
 const end = "2026-09-19T12:00:00Z";
+const readyBootPhase = { phase: "ready", message: null, error: null, sinceEpochSecs: 0, cpuCompatMode: false };
 let ws:any, executions:Record<string,any>, enabled:Map<string,boolean>, catalog:any;
 beforeEach(() => {
   fetchMock.mockReset();
+  vi.mocked(commands.getBootPhase).mockReset();
+  vi.mocked(commands.getBootPhase).mockResolvedValue(readyBootPhase);
   ws = {cycle:{status:"running",end,finished:{}},drafts:{}};
   executions = {};
   enabled = new Map(WORKFLOW_TASKS.map(task=>[task,true]));
@@ -142,15 +148,16 @@ describe("workflow agent workspace adapter",()=>{
     expect(await getWorkflowJob("saved:41")).toMatchObject({ status: "incomplete" });
   });
   it.each([
-    ["context_compaction", "Auto-compaction failed: 502", "could not prepare its next step"],
-    ["timeout", "execution timed out after 900s", "ran out of time"],
-    ["agent_error", "Request timed out.", "ran out of time"],
-    ["agent_error", "413 Your conversation is too long for the model's context window", "AI context limit"],
-  ])("explains %s without exposing the raw provider error", async (error_type, error_message, message) => {
+    ["context_compaction", "Auto-compaction failed: 502", "could not prepare its next step", "context_compaction"],
+    ["timeout", "execution timed out after 900s", "ran out of time", "timeout"],
+    ["agent_error", "Request timed out.", "ran out of time", "timeout"],
+    ["agent_error", "413 Your conversation is too long for the model's context window", "AI context limit", "context_length_exceeded"],
+    ["workflow_allowance_paused", "quota hit", "paused to preserve AI allowance", "allowance_paused"],
+    ["workflow_business_required", "free plan", "requires Business", "business_required"],
+  ])("explains %s without exposing the raw provider error and attaches enumerated errorCode", async (error_type, error_message, message, expectedCode) => {
     executions["workflow-discover"] = { id: 42, status: "failed", started_at: end, error_type, error_message };
     const result = await getWorkflowJob("failed:42");
-    expect(result).toMatchObject({ status: "failed", message: expect.stringContaining(message) });
-    expect(result.message).toContain("Try again to continue");
+    expect(result).toMatchObject({ status: "failed", errorCode: expectedCode, message: expect.stringContaining(message) });
     expect(result.message).not.toContain(error_message);
   });
   it("saves only human corrections, never a stale full catalog",async()=>{
@@ -173,6 +180,38 @@ describe("workflow agent workspace adapter",()=>{
 
 
 describe("catalog request lifecycle", () => {
+  it("retries catalog loading after a database migration without an early HTTP read", async () => {
+    vi.mocked(commands.getBootPhase).mockResolvedValueOnce({ ...readyBootPhase, phase: "migrating_database" });
+    fetchMock.mockRejectedValueOnce(new TypeError("Connection unavailable"));
+
+    await expect(loadScheduledCatalog()).rejects.toMatchObject({ status: 503 });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(response(fixtureWorkflowAnalysis));
+    await expect(loadScheduledCatalog()).resolves.toEqual(fixtureWorkflowAnalysis);
+  });
+
+  it("preserves an opaque failure when the native engine is ready", async () => {
+    const failure = new TypeError("Connection unavailable");
+    fetchMock.mockRejectedValueOnce(failure);
+
+    await expect(loadScheduledCatalog()).rejects.toBe(failure);
+  });
+
+  it("preserves a catalog read error after the native engine starts", async () => {
+    fetchMock.mockResolvedValueOnce(response({ error: "workflow_catalog_unreadable" }, 503));
+
+    await expect(loadScheduledCatalog()).rejects.toMatchObject({
+      message: "workflow_catalog_unreadable", status: 503,
+    });
+  });
+
+  it("preserves an HTTP startup failure even when the response has no JSON", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("Service unavailable", { status: 503 }));
+    await expect(loadScheduledCatalog()).rejects.toMatchObject({ status: 503 });
+  });
+
   it("bounds stalled requests and classifies timeouts for reconnect", async () => {
     vi.useFakeTimers();
     try {
@@ -189,12 +228,16 @@ describe("catalog request lifecycle", () => {
   it("propagates cancellation and cleans up its deadline", async () => {
     vi.useFakeTimers();
     try {
+      let requestStarted!: () => void;
+      const started = new Promise<void>(resolve => { requestStarted = resolve; });
       fetchMock.mockImplementation((_path, init) => new Promise((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        requestStarted();
       }));
       const controller = new AbortController();
       const result = loadScheduledCatalog(controller.signal);
       const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" });
+      await started;
       controller.abort();
       await rejected;
       expect(vi.getTimerCount()).toBe(0);

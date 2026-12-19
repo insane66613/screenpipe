@@ -7,6 +7,11 @@ pub mod install_metadata;
 pub mod policy;
 
 #[cfg(feature = "enterprise-support")]
+pub(crate) mod raw_upload;
+#[cfg(feature = "enterprise-support")]
+pub(crate) mod raw_upload_attestation;
+
+#[cfg(feature = "enterprise-support")]
 pub mod sync;
 
 #[cfg(feature = "enterprise-support")]
@@ -17,6 +22,9 @@ pub mod device_config;
 
 #[cfg(feature = "enterprise-support")]
 pub mod managed_settings;
+
+#[cfg(feature = "enterprise-support")]
+pub(crate) mod runtime_policy;
 
 #[cfg(feature = "enterprise-support")]
 pub(crate) mod recording_events;

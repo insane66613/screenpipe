@@ -7,6 +7,7 @@
 //! Reuses the UIA CacheRequest-based capture from `platform::windows_uia` to walk
 //! the focused window's tree and extract all visible text — matching macOS behavior.
 
+use super::windows_uia_deadline::{is_tree_suppressed, UiaTreeRequests};
 use super::{
     apply_focused_window_filters, AccessibilityTreeNode, FocusedWindowFilterResult, NodeBounds,
     SkipReason, TreeSnapshot, TreeWalkResult, TreeWalkerConfig, TreeWalkerPlatform,
@@ -19,11 +20,11 @@ use anyhow::Result;
 use chrono::Utc;
 use screenpipe_core::window_pattern::{self, WindowPattern};
 use std::cell::UnsafeCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HWND, MAX_PATH, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -83,6 +84,7 @@ const SKIP_TYPES: &[&str] = &[
 ];
 
 const RPC_E_CHANGED_MODE_CODE: i32 = 0x80010106u32 as i32;
+const DEFAULT_UIA_PROVIDER_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// UIA control types that carry user-visible text in name or value.
 const TEXT_TYPES: &[&str] = &[
@@ -181,6 +183,19 @@ pub struct WindowsTreeWalker {
 /// The `Send` bound is required by `TreeWalkerPlatform` (for `Box<dyn …>` transfer).
 unsafe impl Send for WindowsTreeWalker {}
 
+fn evaluate_windows_focused_window_filters(
+    config: &TreeWalkerConfig,
+    app_name: String,
+    window_name: String,
+) -> FocusedWindowFilterResult {
+    let app_lower = app_name.to_lowercase();
+    let excluded = EXCLUDED_APPS
+        .iter()
+        .any(|excluded| app_lower.contains(excluded));
+
+    apply_focused_window_filters(config, app_name, window_name, false, excluded)
+}
+
 pub(super) fn check_focused_window_filters(
     config: &TreeWalkerConfig,
 ) -> Result<FocusedWindowFilterResult> {
@@ -189,18 +204,11 @@ pub(super) fn check_focused_window_filters(
             Some(metadata) => metadata,
             None => return Ok(FocusedWindowFilterResult::NotFound),
         };
-    let app_lower = app_name.to_lowercase();
-    let excluded = EXCLUDED_APPS
-        .iter()
-        .any(|excluded| app_lower.contains(excluded))
-        || crate::platform::windows_uia::is_fragile_uia_tree_provider(&app_name);
 
-    Ok(apply_focused_window_filters(
+    Ok(evaluate_windows_focused_window_filters(
         config,
         app_name,
         window_name.unwrap_or_default(),
-        false,
-        excluded,
     ))
 }
 
@@ -378,15 +386,6 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
             return Ok(TreeWalkResult::Skipped(SkipReason::ExcludedApp));
         }
 
-        // Skip apps whose in-process UIA providers crash the host process when an
-        // external client materializes their full subtree (Outlook Classic on Sent
-        // Items) — same exemption as the periodic worker path. OCR still captures
-        // the on-screen content for these apps.
-        if crate::platform::windows_uia::is_fragile_uia_tree_provider(&app_name) {
-            debug!(app = %app_name, pid, "a11y: skipped — fragile UIA tree provider (crash-prone)");
-            return Ok(TreeWalkResult::Skipped(SkipReason::ExcludedApp));
-        }
-
         // Get window title
         let window_name = unsafe {
             let mut buf = [0u16; 512];
@@ -435,7 +434,33 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
             return Ok(TreeWalkResult::Skipped(SkipReason::NotInIncludeList));
         }
 
+        // Skip apps whose in-process UIA providers crash the host process when an
+        // external client materializes their full subtree (Outlook Classic on Sent
+        // Items) — same exemption as the periodic worker path. Return NotFound
+        // (not Skipped(ExcludedApp)) after privacy checks so screenshots and OCR
+        // still capture the on-screen content for these apps.
+        if crate::platform::windows_uia::is_fragile_uia_tree_provider(&app_name) {
+            debug!(
+                app = %app_name,
+                pid,
+                "a11y: skipped tree walk — fragile UIA tree provider (crash-prone); allowing screenshot/OCR"
+            );
+            return Ok(TreeWalkResult::NotFound);
+        }
+
         debug!(app = %app_name, pid, title = %window_name, "a11y: capturing window tree");
+
+        let requests = UiaTreeRequests {
+            executable: executable_key(pid).map(Into::into),
+            timeout: self
+                .config
+                .windows_uia_response_timeout
+                .unwrap_or(DEFAULT_UIA_PROVIDER_RESPONSE_TIMEOUT),
+            watch: self.config.windows_uia_watch.as_ref(),
+        };
+        if requests.is_slow() {
+            return Ok(TreeWalkResult::NotFound);
+        }
 
         // Use adaptive budget overrides when set
         let effective_timeout = self.config.effective_walk_timeout();
@@ -470,11 +495,12 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
                 uia.stop_retained_capture(&mut old);
             }
             *retained_identity = None;
-            match uia.start_retained_capture(hwnd, semantic) {
+            match uia.start_retained_capture(hwnd, semantic, &requests) {
                 Ok(capture) => {
                     *retained = Some(capture);
                     *retained_identity = Some(identity);
                 }
+                Err(_) if requests.is_slow() => return Ok(TreeWalkResult::NotFound),
                 Err(error) => {
                     #[cfg(test)]
                     eprintln!(
@@ -492,24 +518,30 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
                         pixel_outcome: "preserved_when_privacy_allows",
                     }
                     .report();
-                    return Ok(if url_policy_requires_fresh {
-                        TreeWalkResult::Skipped(SkipReason::BlockedUrl)
-                    } else {
-                        TreeWalkResult::NotFound
-                    });
+                    return Ok(TreeWalkResult::NotFound);
                 }
             }
         }
         let slice_timeout = remaining_budget.min(std::time::Duration::from_millis(12));
-        let captured = match uia.advance_retained_capture(
+        let capture_result = uia.advance_retained_capture(
             retained.as_mut().expect("retained capture initialized"),
             32,
             retained_max_nodes,
             slice_timeout,
             browser_document_kind(&app_lower),
             url_policy_requires_fresh,
-        ) {
-            Ok(captured) => captured,
+            &requests,
+        );
+        if requests.is_slow() {
+            // The caller may have already retired this worker while UIA was
+            // outstanding. Its existing suspend path removes subscriptions.
+            return Ok(TreeWalkResult::NotFound);
+        }
+        let captured = match capture_result {
+            Ok(captured) => {
+                requests.mark_walk_succeeded();
+                captured
+            }
             Err(error) => {
                 #[cfg(test)]
                 eprintln!(
@@ -531,11 +563,7 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
                     uia.stop_retained_capture(&mut failed);
                 }
                 *retained_identity = None;
-                return Ok(if url_policy_requires_fresh {
-                    TreeWalkResult::Skipped(SkipReason::BlockedUrl)
-                } else {
-                    TreeWalkResult::NotFound
-                });
+                return Ok(TreeWalkResult::NotFound);
             }
         };
         let url_policy_enabled = url_policy_requires_fresh;
@@ -543,6 +571,10 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
             .retained
             .as_ref()
             .and_then(|stats| stats.fresh_url.clone());
+        let document_found = captured
+            .retained
+            .as_ref()
+            .is_some_and(|stats| stats.document_found);
         if let Some(stats) = captured.retained.as_ref() {
             debug!(
                 provider_calls = stats.calls,
@@ -553,15 +585,6 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
                 slice_ms = slice_timeout.as_millis() as u64,
                 "uia retained capture slice"
             );
-            if url_policy_enabled && !stats.url_fresh {
-                return Ok(TreeWalkResult::Skipped(
-                    if stats.document_pending_discovery {
-                        SkipReason::UrlPending
-                    } else {
-                        SkipReason::BlockedUrl
-                    },
-                ));
-            }
         }
         let root = captured.root;
         let truncation_reason = if captured
@@ -613,10 +636,14 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
             &mut semantic_nodes,
             &mut walk_index,
         );
-        if url_policy_enabled {
-            // The freshly read committed Document value is authoritative for URL
-            // policy. A retained Document value may lag same-title navigation.
-            browser_url = fresh_policy_url;
+        if let Some(fresh_url) = fresh_policy_url {
+            // Prefer the freshly read committed Document value so a retained
+            // Document node cannot lag same-title navigation.
+            browser_url = Some(fresh_url);
+        } else if url_policy_enabled && !document_found {
+            // Document identity changed or is still awaiting discovery; clear any
+            // stale retained URL rather than blocking an unconfirmed tab.
+            browser_url = None;
         }
 
         if hit_ignored_extension {
@@ -717,20 +744,50 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
     }
 }
 
+/// Whether Windows AX has stopped retrieving trees for this process image.
+pub fn windows_uia_tree_suppressed(pid: i32) -> bool {
+    u32::try_from(pid)
+        .ok()
+        .and_then(executable_key)
+        .is_some_and(|path| is_tree_suppressed(&path))
+}
+
+fn executable_key(pid: u32) -> Option<String> {
+    with_executable_path(pid, |path| String::from_utf16_lossy(path).to_lowercase())
+}
+
+fn with_executable_path<T>(pid: u32, read: impl FnOnce(&[u16]) -> T) -> Option<T> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let query = |path: &mut [u16]| {
+        let mut path_len = path.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut path_len,
+            )?;
+        }
+        Ok::<_, windows::core::Error>(path_len as usize)
+    };
+    let mut path = [0u16; MAX_PATH as usize];
+    let result = match query(&mut path) {
+        Ok(len) => Some(read(&path[..len])),
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+            let mut long_path = vec![0u16; 32_768];
+            query(&mut long_path)
+                .ok()
+                .map(|len| read(&long_path[..len]))
+        }
+        Err(_) => None,
+    };
+    let _ = unsafe { CloseHandle(process) };
+    result
+}
+
 fn windows_app_version(pid: u32, identity: &str) -> Option<String> {
     super::app_version::cached_app_version(format!("windows:{pid}:{identity}"), || unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut path = vec![0u16; 32_768];
-        let mut path_len = path.len() as u32;
-        let query_result = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut path_len,
-        );
-        let _ = CloseHandle(process);
-        query_result.ok()?;
-        path.truncate(path_len as usize);
+        let mut path = with_executable_path(pid, <[u16]>::to_vec)?;
         path.push(0);
 
         let path = PCWSTR(path.as_ptr());
@@ -1835,6 +1892,52 @@ mod tests {
     fn test_excluded_apps() {
         assert!(EXCLUDED_APPS.iter().any(|ex| "1password".contains(ex)));
         assert!(!EXCLUDED_APPS.iter().any(|ex| "notepad".contains(ex)));
+    }
+
+    #[test]
+    fn test_outlook_classic_fragile_uia_is_allowed_for_screenshot_and_ocr_unless_user_filtered() {
+        let mut config = TreeWalkerConfig::default();
+        config.compile_patterns();
+
+        // Outlook Classic has a fragile UIA provider, so only its UIA tree walk
+        // is skipped — focused-window filters must still allow screenshots/OCR.
+        let allowed = evaluate_windows_focused_window_filters(
+            &config,
+            "OUTLOOK.EXE".to_string(),
+            "Inbox - Outlook".to_string(),
+        );
+        assert!(
+            matches!(allowed, FocusedWindowFilterResult::Allowed { .. }),
+            "expected Outlook Classic to be allowed for screenshot/OCR, got {allowed:?}"
+        );
+
+        // User-configured ignore patterns still take effect on Outlook Classic.
+        let mut ignored_cfg = TreeWalkerConfig::default();
+        ignored_cfg.ignored_windows.push("OUTLOOK.EXE".to_string());
+        ignored_cfg.compile_patterns();
+        let ignored = evaluate_windows_focused_window_filters(
+            &ignored_cfg,
+            "OUTLOOK.EXE".to_string(),
+            "Inbox - Outlook".to_string(),
+        );
+        assert!(matches!(
+            ignored,
+            FocusedWindowFilterResult::Skipped(SkipReason::UserIgnored)
+        ));
+
+        // User-configured include lists still take effect on Outlook Classic.
+        let mut include_cfg = TreeWalkerConfig::default();
+        include_cfg.included_windows.push("Chrome".to_string());
+        include_cfg.compile_patterns();
+        let not_included = evaluate_windows_focused_window_filters(
+            &include_cfg,
+            "OUTLOOK.EXE".to_string(),
+            "Inbox - Outlook".to_string(),
+        );
+        assert!(matches!(
+            not_included,
+            FocusedWindowFilterResult::Skipped(SkipReason::NotInIncludeList)
+        ));
     }
 
     #[test]

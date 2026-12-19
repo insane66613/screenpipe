@@ -41,6 +41,7 @@ name: Audio Eval
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/screenpipe-audio/src/speaker/**'
       - 'crates/screenpipe-audio/src/audio_manager/**'
@@ -60,14 +61,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   GIT_LFS_SKIP_SMUDGE: 1
   CARGO_TERM_COLOR: always
 
 jobs:
   eval:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A cold run reached its report at 60 minutes before cache upload.
+    # Allow the existing 30-minute download retry budget on top of that run.
+    timeout-minutes: 90
     permissions:
       contents: read
       pull-requests: write
@@ -110,6 +117,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             jq \
+            wget \
             libasound2-dev \
             libpulse-dev \
             libdbus-1-dev \
@@ -125,7 +133,7 @@ jobs:
           echo "OPENBLAS_PATH=/usr/lib/x86_64-linux-gnu/openblas" >> $GITHUB_ENV
 
       # Hash the download script so a script change busts the cache. The
-      # archive itself is 1.9 GB and the Oxford VGG mirror is slow, so
+      # archive itself is 1.9 GB, so
       # cache hits matter — without this we'd burn ~10 min per PR on the
       # download alone.
       - name: Cache VoxConverse fixtures

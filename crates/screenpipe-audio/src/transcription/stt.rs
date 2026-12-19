@@ -49,7 +49,9 @@ impl AlternateStt for audiopipe::Model {
         let result = self
             .transcribe_with_sample_rate(audio, sample_rate, opts)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        Ok(result.text)
+        Ok(crate::transcription::text_utils::collapse_ngram_loops(
+            &result.text,
+        ))
     }
 }
 
@@ -280,6 +282,38 @@ pub async fn process_audio_input(
     filter_music: bool,
     db: &screenpipe_db::DatabaseManager,
 ) -> Result<()> {
+    process_audio_input_with_optional_db(
+        audio,
+        vad_engine,
+        segmentation_model_path,
+        embedding_manager,
+        embedding_extractor,
+        output_path,
+        output_sender,
+        session,
+        metrics,
+        pre_written_path,
+        filter_music,
+        Some(db),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_audio_input_with_optional_db(
+    audio: AudioInput,
+    vad_engine: Arc<Mutex<Box<dyn VadEngine + Send>>>,
+    segmentation_model_path: Option<PathBuf>,
+    embedding_manager: Arc<StdMutex<EmbeddingManager>>,
+    embedding_extractor: Option<Arc<StdMutex<EmbeddingExtractor>>>,
+    output_path: &PathBuf,
+    output_sender: &flume::Sender<TranscriptionResult>,
+    session: &mut TranscriptionSession,
+    metrics: Arc<AudioPipelineMetrics>,
+    pre_written_path: Option<String>,
+    filter_music: bool,
+    db: Option<&screenpipe_db::DatabaseManager>,
+) -> Result<()> {
     // capture_timestamp is set when audio enters the channel. Used for both
     // file naming and DB storage so audio appears at the correct timeline position,
     // even when smart mode defers processing by 20+ minutes.
@@ -301,6 +335,7 @@ pub async fn process_audio_input(
 
     let is_output_device = audio.device.device_type == crate::core::device::DeviceType::Output;
     let device_name = audio.device.to_string();
+    let loop_embedding_manager = embedding_manager.clone();
     let (mut segments, speech_ratio_ok, speech_ratio) = prepare_segments(
         &audio_data,
         vad_engine,
@@ -318,9 +353,10 @@ pub async fn process_audio_input(
     if !speech_ratio_ok {
         // The caller already persisted this chunk as pending. Complete it even
         // though VAD intentionally skips STT, without counting a provider call.
-        if let Some(path) =
-            pre_written_path.filter(|_| !matches!(session, TranscriptionSession::Disabled))
-        {
+        if let (Some(db), Some(path)) = (
+            db,
+            pre_written_path.filter(|_| !matches!(session, TranscriptionSession::Disabled)),
+        ) {
             super::handle_new_transcript::finish_without_text(
                 db,
                 &path,
@@ -331,9 +367,11 @@ pub async fn process_audio_input(
         return Ok(());
     }
 
-    // Use the pre-written path if audio was already persisted before deferral,
-    // otherwise write now (fallback for callers that don't pre-persist)
-    let file_path = if let Some(path) = pre_written_path {
+    // Raw capture only needs the transcript, not a timeline media file.
+    // For the DB pipeline, write a file here if early persistence didn't.
+    let file_path = if db.is_none() {
+        String::new()
+    } else if let Some(path) = pre_written_path {
         path
     } else {
         let capture_dt = chrono::DateTime::from_timestamp(timestamp as i64, 0);
@@ -359,13 +397,15 @@ pub async fn process_audio_input(
 
     while let Some(segment) = segments.recv().await {
         let path = file_path.clone();
-        let transcription_result = run_stt(
+        let local_speaker = resolve_segment_speaker_label(&segment, &loop_embedding_manager);
+        let transcription_result = run_stt_with_speaker(
             segment,
             audio.device.clone(),
             &device_name,
             path,
             timestamp,
             session,
+            local_speaker.as_deref(),
         )
         .await?;
 
@@ -381,6 +421,26 @@ pub async fn process_audio_input(
     Ok(())
 }
 
+fn resolve_segment_speaker_label(
+    segment: &SpeechSegment,
+    embedding_manager: &Arc<StdMutex<EmbeddingManager>>,
+) -> Option<String> {
+    let cluster_id = segment.speaker.trim().parse::<usize>().ok()?;
+    if let Ok(mgr) = embedding_manager.lock() {
+        if let Some(name) = mgr.speaker_name(cluster_id) {
+            return Some(name.to_string());
+        }
+    }
+    if !segment.embedding.is_empty()
+        && crate::speaker::identify_gate::speaker_identify_decision(
+            crate::speaker::identify_gate::segment_duration_secs(segment.start, segment.end),
+        ) != crate::speaker::identify_gate::SpeakerIdentifyDecision::Skip
+    {
+        return Some(format!("speaker:{cluster_id}"));
+    }
+    None
+}
+
 pub async fn run_stt(
     segment: SpeechSegment,
     device: Arc<AudioDevice>,
@@ -388,6 +448,18 @@ pub async fn run_stt(
     path: String,
     timestamp: u64,
     session: &mut TranscriptionSession,
+) -> Result<TranscriptionResult> {
+    run_stt_with_speaker(segment, device, device_name, path, timestamp, session, None).await
+}
+
+async fn run_stt_with_speaker(
+    segment: SpeechSegment,
+    device: Arc<AudioDevice>,
+    device_name: &str,
+    path: String,
+    timestamp: u64,
+    session: &mut TranscriptionSession,
+    local_speaker_label: Option<&str>,
 ) -> Result<TranscriptionResult> {
     let audio = segment.samples.clone();
     let sample_rate = segment.sample_rate;
@@ -397,7 +469,29 @@ pub async fn run_stt(
     {
         Ok(output) => {
             let diarization_segments = offset_diarization_segments(output, segment.start);
-            Ok(TranscriptionResult {
+            let fallback_speaker = (!segment.embedding.is_empty()
+                && crate::speaker::identify_gate::speaker_identify_decision(
+                    crate::speaker::identify_gate::segment_duration_secs(
+                        segment.start,
+                        segment.end,
+                    ),
+                ) != crate::speaker::identify_gate::SpeakerIdentifyDecision::Skip)
+                .then(|| {
+                    segment
+                        .speaker
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .map(|id| format!("speaker:{id}"))
+                        .or_else(|| {
+                            (!segment.speaker.trim().is_empty()
+                                && !segment.speaker.trim().eq_ignore_ascii_case("unknown"))
+                            .then(|| segment.speaker.trim().to_string())
+                        })
+                })
+                .flatten();
+            let speaker_label = local_speaker_label.or(fallback_speaker.as_deref());
+            let result = TranscriptionResult {
                 input: AudioInput {
                     data: Arc::new(audio),
                     sample_rate,
@@ -414,7 +508,9 @@ pub async fn run_stt(
                 end_time: segment.end,
                 diarization_provider: diarization_segments.diarization_provider,
                 diarization_segments: diarization_segments.diarization_segments,
-            })
+            };
+            super::handle_new_transcript::append_live_transcript(&result, speaker_label).await;
+            Ok(result)
         }
         Err(e) => {
             error!("STT error for input {}: {:?}", device, e);

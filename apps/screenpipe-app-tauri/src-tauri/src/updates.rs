@@ -34,7 +34,7 @@ fn consumer_update_channel(settings: Option<&SettingsStore>) -> &'static str {
     }
 }
 
-fn consumer_update_endpoint(channel: &str) -> String {
+fn app_update_endpoint(channel: &str) -> String {
     format!(
         "https://screenpipe.com/api/app-update/{channel}/{{{{target}}}}-{{{{arch}}}}/{{{{current_version}}}}"
     )
@@ -43,14 +43,22 @@ fn consumer_update_endpoint(channel: &str) -> String {
 fn configured_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, Error> {
     let mut builder = app.updater_builder();
     let settings = SettingsStore::get(app).ok().flatten();
+    let managed = is_enterprise_build(app);
     let is_beta_build = app.config().identifier.contains("beta");
     // Packaged updater acceptance supplies a local signed fixture endpoint.
     // Keep that endpoint in E2E builds; shipping consumer builds use their channel.
-    if !cfg!(feature = "enterprise-build") && !is_beta_build && !cfg!(feature = "e2e") {
-        let channel = consumer_update_channel(settings.as_ref());
-        builder = builder.endpoints(vec![consumer_update_endpoint(channel).parse()?])?;
+    if !crate::app_mode::is_enterprise_package()
+        && (managed || !is_beta_build)
+        && !cfg!(feature = "e2e")
+    {
+        let channel = match (managed, is_beta_build) {
+            (true, true) => "managed-beta",
+            (true, false) => "managed",
+            (false, _) => consumer_update_channel(settings.as_ref()),
+        };
+        builder = builder.endpoints(vec![app_update_endpoint(channel).parse()?])?;
     }
-    if is_enterprise_build(app) {
+    if managed {
         if let Some(license_key) = crate::commands::get_enterprise_license_key() {
             builder = builder.header("X-License-Key", license_key)?;
         }
@@ -115,23 +123,32 @@ async fn install_windows_update(
     update: &tauri_plugin_updater::Update,
     bytes: Vec<u8>,
     timeout: Duration,
+    automatic: bool,
 ) -> Result<(), tauri_plugin_updater::Error> {
     let restart = crate::update_restart::RESTART_SAFETY
         .prepare_restart(timeout)
         .await
         .ok_or_else(|| std::io::Error::other("audio is still initializing; try updating again"))?;
     crate::store::persist_store_before_restart(app).map_err(std::io::Error::other)?;
+    require_update_route(app, EnterpriseUpdateRoute::Tauri)?;
+    require_automatic_update(app, automatic)?;
     let recording = app.state::<RecordingState>();
     let wants_recording = recording.capture_intended();
     stop_before_update(app)
         .await
         .map_err(std::io::Error::other)?;
-    save_pre_update_version(app, update.body.clone());
-    record_update_attempt(app, &update.version);
     // The NSIS handoff exits this process. Keep native startup excluded until
     // that exit; an install error drops the guard so startup can continue.
     UPDATE_RESTART_STARTED.store(true, Ordering::SeqCst);
-    if let Err(error) = update.install(bytes) {
+    let result = require_update_route(app, EnterpriseUpdateRoute::Tauri)
+        .and_then(|()| require_automatic_update(app, automatic))
+        .map_err(tauri_plugin_updater::Error::Io)
+        .and_then(|()| {
+            save_pre_update_version(app, update.body.clone());
+            record_update_attempt(app, &update.version);
+            update.install(bytes)
+        });
+    if let Err(error) = result {
         crate::search_only::cancel_restart();
         crate::search_only::recover_after_failed_update(app.clone());
         UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
@@ -162,11 +179,12 @@ async fn install_windows_update(
 /// The website's /rollback endpoint returns a manifest with a fake high version
 /// so the updater accepts it as an "update".
 pub async fn install_specific_version(app: &tauri::AppHandle, version: &str) -> Result<(), String> {
-    if crate::enterprise_persistence::installed() {
+    if crate::enterprise_persistence::installed() || crate::machine_updater::installed() {
         return Err(
-            "rollback is unavailable for persistence-managed enterprise installations".to_string(),
+            "rollback is unavailable for service-managed installations".to_string(),
         );
     }
+    require_update_route(app, EnterpriseUpdateRoute::Tauri).map_err(|error| error.to_string())?;
     let target_arch = get_target_arch();
     let rollback_url = format!(
         "https://screenpipe.com/api/app-update/rollback/{}/{}",
@@ -210,10 +228,14 @@ pub async fn install_specific_version(app: &tauri::AppHandle, version: &str) -> 
 
     info!("rollback: downloading v{}", version);
 
-    update
-        .download_and_install(|_, _| {}, || {})
+    let bytes = update
+        .download(|_, _| {}, || {})
         .await
-        .map_err(|e| format!("failed to download/install v{}: {}", version, e))?;
+        .map_err(|e| format!("failed to download v{}: {}", version, e))?;
+    require_update_route(app, EnterpriseUpdateRoute::Tauri).map_err(|error| error.to_string())?;
+    update
+        .install(bytes)
+        .map_err(|e| format!("failed to install v{}: {}", version, e))?;
 
     info!("rollback: v{} installed, restart required", version);
     Ok(())
@@ -253,7 +275,7 @@ fn get_target_arch() -> &'static str {
 pub fn is_source_build(_app: &tauri::AppHandle) -> bool {
     // The official-build feature is only enabled during CI releases
     // Source builds will not have this feature enabled
-    !cfg!(feature = "official-build") && !cfg!(feature = "enterprise-build")
+    !cfg!(feature = "official-build") && !crate::app_mode::is_enterprise_package()
 }
 
 /// Enterprise build: update transport is selected by the administrator policy.
@@ -261,58 +283,91 @@ pub fn is_enterprise_build(app: &tauri::AppHandle) -> bool {
     crate::app_mode::is_managed(app)
 }
 
-fn enterprise_app_update_policy(app: &tauri::AppHandle) -> Option<serde_json::Value> {
-    SettingsStore::get(app)
-        .ok()
-        .flatten()
-        .and_then(|settings| settings.extra.get("enterpriseAppUpdatePolicy").cloned())
-}
-
-fn enterprise_update_mode(app: &tauri::AppHandle) -> Option<String> {
-    enterprise_app_update_policy(app)
-        .and_then(|policy| {
-            policy
-                .get("mode")
-                .and_then(|mode| mode.as_str())
-                .map(str::to_string)
-        })
-        .map(|mode| mode.to_lowercase())
+fn enterprise_app_update_policy(settings: &SettingsStore) -> &serde_json::Value {
+    settings
+        .extra
+        .get("enterpriseAppUpdatePolicy")
+        .unwrap_or(&serde_json::Value::Null)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnterpriseUpdateRoute {
     Tauri,
+    MachineService,
     PersistentPackage,
     ExternalManager,
 }
 
 fn enterprise_update_route_for(
     mode: Option<&str>,
-    metadata_managed: bool,
     persistence_installed: bool,
+    machine_updater_installed: bool,
 ) -> EnterpriseUpdateRoute {
-    let external = matches!(mode, Some("mdm") | Some("manual"))
-        || mode == Some("auto_detect") && metadata_managed;
-    if external {
+    // Legacy Auto-detect, unset and unknown modes require an explicit opt-in.
+    if mode != Some("screenpipe") {
         EnterpriseUpdateRoute::ExternalManager
     } else if persistence_installed {
         // The privileged supervisor owns the whole persistence-capable package.
         // Never replace only the app bundle: the package route establishes a
         // trusted maintenance window and reconciles the privileged components.
         EnterpriseUpdateRoute::PersistentPackage
+    } else if machine_updater_installed {
+        EnterpriseUpdateRoute::MachineService
     } else {
         EnterpriseUpdateRoute::Tauri
     }
 }
 
-fn enterprise_update_route(app: &tauri::AppHandle) -> EnterpriseUpdateRoute {
-    let metadata = crate::enterprise_install_metadata::get_enterprise_install_metadata();
-    let mode = enterprise_update_mode(app);
+fn update_route(app: &tauri::AppHandle) -> EnterpriseUpdateRoute {
+    if !is_enterprise_build(app) {
+        return if crate::machine_updater::installed() {
+            EnterpriseUpdateRoute::MachineService
+        } else {
+            EnterpriseUpdateRoute::Tauri
+        };
+    }
+    let settings = SettingsStore::get(app).ok().flatten();
+    let mode = settings
+        .as_ref()
+        .and_then(|settings| enterprise_app_update_policy(settings)["mode"].as_str());
     enterprise_update_route_for(
-        mode.as_deref(),
-        metadata.managed,
+        mode,
         crate::enterprise_persistence::installed(),
+        crate::machine_updater::installed(),
     )
+}
+
+fn require_update_route(
+    app: &tauri::AppHandle,
+    expected: EnterpriseUpdateRoute,
+) -> std::io::Result<()> {
+    if update_route(app) == expected && expected != EnterpriseUpdateRoute::ExternalManager {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "workspace update policy does not allow this update",
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn require_automatic_update(app: &tauri::AppHandle, automatic: bool) -> std::io::Result<()> {
+    if automatic && !load_auto_update_enabled(app) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "automatic app installation is disabled",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn staged_app_update_allowed(app: &tauri::AppHandle) -> bool {
+    update_route(app) == EnterpriseUpdateRoute::Tauri
+        && (!is_enterprise_build(app)
+            || (update_restart_started() && !crate::enterprise_policy::is_app_ui_hidden())
+            || load_auto_update_enabled(app))
 }
 
 /// Snapshot of a pending update, exposed to the frontend via
@@ -507,6 +562,18 @@ fn request_persistent_update_for_restart() -> Result<(), String> {
     result.map(|_| ())
 }
 
+fn request_machine_update_for_restart() -> Result<(), String> {
+    let result = crate::machine_updater::request_staged_update_and_wake().and_then(|version| {
+        version.ok_or_else(|| {
+            "machine update is no longer staged; check for updates again".to_string()
+        })
+    });
+    if result.is_err() {
+        UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+    }
+    result.map(|_| ())
+}
+
 const MEETING_RESTART_QUIET_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,8 +736,10 @@ pub async fn restart_for_update(
     timeout_secs: Option<u64>,
 ) -> Result<String, String> {
     let cap = Duration::from_secs(timeout_secs.unwrap_or(BANNER_GATE_TIMEOUT_SECS));
+    let route = update_route(&app);
+    require_update_route(&app, route).map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
-    if !is_enterprise_build(&app) || enterprise_update_route(&app) == EnterpriseUpdateRoute::Tauri {
+    if route == EnterpriseUpdateRoute::Tauri {
         // Keep recovery running during the download. Reserve native startup
         // only for the bounded teardown and installer handoff.
         let update = configured_updater(&app)
@@ -683,11 +752,32 @@ pub async fn restart_for_update(
             .download(|_, _| {}, || {})
             .await
             .map_err(|error| error.to_string())?;
-        install_windows_update(&app, &update, bytes, cap)
+        install_windows_update(&app, &update, bytes, cap, false)
             .await
             .map_err(|error| error.to_string())?;
         return Ok("proceed".into());
     }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let manual_update = if app
+        .state::<Arc<UpdatesManager>>()
+        .linux_install_pending
+        .load(Ordering::SeqCst)
+    {
+        let update = configured_updater(&app)
+            .map_err(|error| error.to_string())?
+            .check()
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "no update is available; check for updates again".to_string())?;
+        let bytes = update
+            .download(|_, _| {}, || {})
+            .await
+            .map_err(|error| error.to_string())?;
+        Some((update, bytes))
+    } else {
+        None
+    };
 
     let Some(restart) = crate::update_restart::RESTART_SAFETY
         .prepare_restart(cap)
@@ -706,16 +796,19 @@ pub async fn restart_for_update(
         format!("failed to persist settings before update restart: {err}")
     })?;
 
-    let persistent_version = if is_enterprise_build(&app)
-        && enterprise_update_route(&app) == EnterpriseUpdateRoute::PersistentPackage
-    {
-        Some(
+    require_update_route(&app, route).map_err(|error| error.to_string())?;
+    let staged_service_version = match route {
+        EnterpriseUpdateRoute::PersistentPackage => Some(
             crate::enterprise_persistence::staged_version().ok_or_else(|| {
                 "persistent update is no longer staged; check for updates again".to_string()
             })?,
-        )
-    } else {
-        None
+        ),
+        EnterpriseUpdateRoute::MachineService => Some(
+            crate::machine_updater::staged_version().ok_or_else(|| {
+                "machine update is no longer staged; check for updates again".to_string()
+            })?,
+        ),
+        EnterpriseUpdateRoute::Tauri | EnterpriseUpdateRoute::ExternalManager => None,
     };
 
     // Only the first trigger applies; later ones ride the in-flight restart.
@@ -727,7 +820,7 @@ pub async fn restart_for_update(
     // Durable "we are about to apply vX" marker: the next boot compares it
     // with the running version, so a swap that silently failed to apply is
     // detected instead of the app just quietly staying old.
-    if let Some(to_version) = persistent_version.clone().or_else(|| {
+    if let Some(to_version) = staged_service_version.clone().or_else(|| {
         #[cfg(target_os = "macos")]
         {
             crate::staged_update::staged_version()
@@ -745,8 +838,30 @@ pub async fn restart_for_update(
     // Recording-mode recovery still permits a bounded teardown timeout.
     // Search-only mode defers the update if the database owner cannot drain.
     stop_before_update(&app).await?;
-    if persistent_version.is_some() {
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    if let Some((update, bytes)) = manual_update {
+        let result = require_update_route(&app, route)
+            .map_err(tauri_plugin_updater::Error::Io)
+            .and_then(|()| {
+                record_update_attempt(&app, &update.version);
+                update.install(bytes)
+            });
+        if let Err(error) = result {
+            UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+            crate::search_only::cancel_restart();
+            crate::search_only::recover_after_failed_update(app.clone());
+            return Err(error.to_string());
+        }
+    }
+    if route == EnterpriseUpdateRoute::PersistentPackage {
         if let Err(error) = request_persistent_update_for_restart() {
+            UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+            crate::search_only::cancel_restart();
+            crate::search_only::recover_after_failed_update(app.clone());
+            return Err(error);
+        }
+    } else if route == EnterpriseUpdateRoute::MachineService {
+        if let Err(error) = request_machine_update_for_restart() {
             UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
             crate::search_only::cancel_restart();
             crate::search_only::recover_after_failed_update(app.clone());
@@ -757,7 +872,7 @@ pub async fn restart_for_update(
     // Off-thread so the IPC reply flushes before runtime teardown.
     // Keep the reservation until process exit, including that IPC delay.
     std::mem::forget(restart);
-    if persistent_version.is_some() {
+    if staged_service_version.is_some() {
         crate::process_exit::request_full_app_quit(app.clone());
     } else {
         crate::process_exit::request_prepared_app_relaunch(
@@ -1104,53 +1219,27 @@ fn auto_update_enabled_from_settings(settings: Result<Option<SettingsStore>, Str
         .unwrap_or(false)
 }
 
-/// A "Run hidden" managed device has no UI: no settings panel to flip auto-update
-/// on, and no "Restart to update" banner to click. So if auto-update resolved to
-/// off (an admin disabled it, or `allow_employee_override` left the device's own
-/// setting off), a hidden device would be stranded on whatever version it
-/// installed — silently, forever, with no recourse. Force auto-update ON when the
-/// app UI is hidden: the employee-override only makes sense when there's a UI to
-/// honor it.
-///
-/// EXCEPTION — never force when updates are managed externally (`mode = mdm |
-/// manual`, or `auto_detect` with MDM detected). There the in-app updater is
-/// intentionally off so it doesn't fight Intune/MDM, and `check_for_updates`
-/// already bails before reaching here; we gate again so this can't regress if
-/// that ordering ever changes. Visible installs always honor the stored setting.
-fn resolve_auto_update_enabled(
-    settings_enabled: bool,
-    app_ui_hidden: bool,
-    updates_managed_externally: bool,
-) -> bool {
-    if updates_managed_externally {
-        return settings_enabled;
+fn enterprise_auto_update_enabled(settings: &SettingsStore, app_ui_hidden: bool) -> bool {
+    let policy = enterprise_app_update_policy(settings);
+    if policy["mode"].as_str() != Some("screenpipe") {
+        return false;
     }
-    app_ui_hidden || settings_enabled
+    // Hidden devices have no employee update controls. Use the workspace
+    // default there and whenever the workspace locks the employee setting.
+    if app_ui_hidden || policy["allow_employee_override"] == false {
+        return policy["default_auto_update"] == true;
+    }
+    settings.auto_update
 }
 
 fn load_auto_update_enabled(app: &tauri::AppHandle) -> bool {
     let settings = SettingsStore::get(app);
-    match &settings {
-        Ok(Some(settings)) => debug!("auto-update setting: {}", settings.auto_update),
-        Ok(None) => warn!("settings missing during update check; auto-update disabled"),
-        Err(err) => warn!(
-            "failed to read settings during update check; auto-update disabled: {}",
-            err
-        ),
+    if is_enterprise_build(app) {
+        return settings.ok().flatten().is_some_and(|settings| {
+            enterprise_auto_update_enabled(&settings, crate::enterprise_policy::is_app_ui_hidden())
+        });
     }
-    let settings_enabled = auto_update_enabled_from_settings(settings);
-    let app_ui_hidden = crate::enterprise_policy::is_app_ui_hidden();
-    // mdm/manual (and auto_detect-with-MDM) => updates are managed outside the
-    // app; don't override that even when hidden.
-    let updates_managed_externally = is_enterprise_build(app)
-        && enterprise_update_route(app) == EnterpriseUpdateRoute::ExternalManager;
-    if app_ui_hidden && !settings_enabled && !updates_managed_externally {
-        info!(
-            "enterprise: forcing auto-update ON in hidden UI mode \
-             (no banner/settings exist to trigger it otherwise)"
-        );
-    }
-    resolve_auto_update_enabled(settings_enabled, app_ui_hidden, updates_managed_externally)
+    auto_update_enabled_from_settings(settings)
 }
 
 pub struct UpdatesManager {
@@ -1160,6 +1249,8 @@ pub struct UpdatesManager {
     /// None for enterprise builds (no in-app update UI).
     update_menu_item: Option<MenuItem<Wry>>,
     update_installed: Arc<Mutex<bool>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    linux_install_pending: AtomicBool,
     /// Latest pending update info, mirrored to the frontend on demand. None
     /// until an update is detected; populated before download, then flipped
     /// to downloaded=true once the bundle lands. Survives webview-mount
@@ -1266,6 +1357,8 @@ impl UpdatesManager {
             interval: Duration::from_secs(interval_minutes * 60),
             update_available: Arc::new(Mutex::new(false)),
             update_installed: Arc::new(Mutex::new(false)),
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            linux_install_pending: AtomicBool::new(false),
             pending_update: Arc::new(Mutex::new(None)),
             app: app.clone(),
             update_menu_item,
@@ -1301,17 +1394,15 @@ impl UpdatesManager {
 
         // Enterprise: honor the dashboard-selected external, ordinary in-app,
         // or privileged persistent-package transport for this install context.
-        let enterprise_route = if is_enterprise_build(&self.app) {
-            enterprise_update_route(&self.app)
-        } else {
-            EnterpriseUpdateRoute::Tauri
-        };
+        let enterprise_route = update_route(&self.app);
         if enterprise_route == EnterpriseUpdateRoute::ExternalManager {
-            info!(
-                "enterprise build, updates managed outside app (mode={:?})",
-                enterprise_update_mode(&self.app)
-            );
-            return Result::Ok(false);
+            info!("workspace update policy does not allow Screenpipe updates");
+            *self.pending_update.lock().await = None;
+            *self.update_available.lock().await = false;
+            *self.update_installed.lock().await = false;
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            self.linux_install_pending.store(false, Ordering::SeqCst);
+            return Ok(false);
         }
 
         // Handle source/community builds
@@ -1396,6 +1487,14 @@ impl UpdatesManager {
             }
         }
         if let Ok(Some(update)) = check_result {
+            let auto_update = load_auto_update_enabled(&self.app);
+            if update_route(&self.app) != enterprise_route
+                || (is_enterprise_build(&self.app)
+                    && crate::enterprise_policy::is_app_ui_hidden()
+                    && !auto_update)
+            {
+                return Ok(false);
+            }
             // Promote/skip decision for the periodic re-poll (#5784). Without this
             // the app pinned to the first version it saw and never promoted when a
             // newer one shipped (offered v165 forever once v166 was out).
@@ -1464,8 +1563,6 @@ impl UpdatesManager {
                 persistent: enterprise_route == EnterpriseUpdateRoute::PersistentPackage,
             });
 
-            let auto_update = load_auto_update_enabled(&self.app);
-
             if let Some(ref item) = self.update_menu_item {
                 item.set_enabled(true)?;
                 crate::localization::ui_menu("Update available: v{value1}", &[("value1", (update.version).to_string())], item)?;
@@ -1501,18 +1598,21 @@ impl UpdatesManager {
                 });
             }
 
-            // Windows quirk: the Tauri updater's download_and_install launches
-            // the NSIS/MSI installer and calls std::process::exit(0) at the end
-            // (see tauri-plugin-updater install_inner on Windows). Unlike macOS
-            // where it just stages files in place, calling it on Windows IS the
-            // install — there's no way to "silently pre-download" without
-            // triggering the restart. When auto_update is off we must defer to
-            // the user's banner click; the frontend handler in
-            // update-banner.tsx re-checks and runs downloadAndInstall itself.
-            #[cfg(target_os = "windows")]
-            if !auto_update && enterprise_route != EnterpriseUpdateRoute::PersistentPackage {
+            // Windows launches the installer immediately. Linux installs in
+            // place, so managed installs with automatic installation off must
+            // also wait for an explicit banner click. macOS stages until exit.
+            let defer_install_to_banner = !auto_update
+                && !matches!(
+                    enterprise_route,
+                    EnterpriseUpdateRoute::PersistentPackage | EnterpriseUpdateRoute::MachineService
+                )
+                && (cfg!(target_os = "windows")
+                    || (cfg!(target_os = "linux") && is_enterprise_build(&self.app)));
+            if defer_install_to_banner {
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                self.linux_install_pending.store(true, Ordering::SeqCst);
                 info!(
-                    "auto-update disabled on windows; deferring installer to user banner click (v{})",
+                    "automatic install disabled; deferring installer to user banner click (v{})",
                     update.version
                 );
 
@@ -1651,6 +1751,8 @@ impl UpdatesManager {
                     #[cfg(target_os = "windows")]
                     let result = if let Some(result) = persistent_result {
                         result
+                    } else if enterprise_route == EnterpriseUpdateRoute::MachineService {
+                        crate::machine_updater::stage_update(&self.app, &update, on_chunk).await
                     } else {
                         match update.download(on_chunk, || {}).await {
                             Ok(bytes) => {
@@ -1662,6 +1764,7 @@ impl UpdatesManager {
                                     &update,
                                     bytes,
                                     AUTO_UPDATE_GATE_TIMEOUT,
+                                    auto_update,
                                 )
                                 .await
                             }
@@ -1673,12 +1776,19 @@ impl UpdatesManager {
                         Ok(bytes) => {
                             // Verify the download before stopping the one server.
                             // Preserve recording-mode update recovery behavior.
+                            require_update_route(&self.app, enterprise_route)?;
+                            if is_enterprise_build(&self.app) {
+                                require_automatic_update(&self.app, true)?;
+                            }
                             let stopped = if crate::search_only::is_active() {
                                 stop_before_update(&self.app).await.map_err(std::io::Error::other)
                             } else { Ok(()) };
                             match stopped {
                                 Ok(()) => {
-                                    let installed = update.install(bytes);
+                                    let installed = require_update_route(&self.app, enterprise_route)
+                                        .and_then(|()| require_automatic_update(&self.app, is_enterprise_build(&self.app)))
+                                        .map_err(tauri_plugin_updater::Error::Io)
+                                        .and_then(|()| update.install(bytes));
                                     // Linux replaces the executable in place;
                                     // the current process continues serving until
                                     // the later automatic or user-driven restart.
@@ -1735,6 +1845,8 @@ impl UpdatesManager {
 
             match download_result {
                 Ok(_) => {
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    self.linux_install_pending.store(false, Ordering::SeqCst);
                     // Clear any prior failure marker — this version is good now.
                     *self.last_failed_update.lock().await = None;
                     *self.update_installed.lock().await = true;
@@ -1881,6 +1993,12 @@ impl UpdatesManager {
                 );
                 wait_for_meeting_restart_window(&self.app).await;
 
+                if update_route(&self.app) != enterprise_route
+                    || !load_auto_update_enabled(&self.app)
+                {
+                    return Ok(false);
+                }
+
                 // Claim the restart only after the meeting wait so a manual
                 // banner/tray click can proceed while auto-update is deferred.
                 // If it already did, avoid a second teardown and relaunch.
@@ -1893,6 +2011,8 @@ impl UpdatesManager {
 
                 let persistent_update =
                     enterprise_route == EnterpriseUpdateRoute::PersistentPackage;
+                let machine_service_update =
+                    enterprise_route == EnterpriseUpdateRoute::MachineService;
 
                 stop_before_update(&self.app)
                     .await
@@ -1904,9 +2024,16 @@ impl UpdatesManager {
                         crate::search_only::recover_after_failed_update(self.app.clone());
                         return Err(std::io::Error::other(error).into());
                     }
+                } else if machine_service_update {
+                    if let Err(error) = request_machine_update_for_restart() {
+                        UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+                        crate::search_only::cancel_restart();
+                        crate::search_only::recover_after_failed_update(self.app.clone());
+                        return Err(std::io::Error::other(error).into());
+                    }
                 }
                 std::mem::forget(restart);
-                if persistent_update {
+                if persistent_update || machine_service_update {
                     crate::process_exit::request_full_app_quit(self.app.clone());
                 } else {
                     crate::process_exit::request_prepared_app_relaunch(
@@ -1972,6 +2099,9 @@ impl UpdatesManager {
     /// Read the current pending update snapshot, for the frontend banner to
     /// hydrate when its listener mounts late and misses the event.
     pub async fn pending_update_snapshot(&self) -> Option<PendingUpdateSnapshot> {
+        if update_route(&self.app) == EnterpriseUpdateRoute::ExternalManager {
+            return None;
+        }
         self.pending_update.lock().await.clone()
     }
 
@@ -2763,7 +2893,7 @@ pub(crate) mod tests {
     fn old_settings_use_stable_update_channel() {
         assert_eq!(consumer_update_channel(None), "stable");
         assert!(
-            consumer_update_endpoint(consumer_update_channel(None)).contains("/app-update/stable/")
+            app_update_endpoint(consumer_update_channel(None)).contains("/app-update/stable/")
         );
     }
 
@@ -2774,7 +2904,7 @@ pub(crate) mod tests {
 
         assert_eq!(consumer_update_channel(Some(&settings)), "pre-release");
         assert_eq!(
-            consumer_update_endpoint("pre-release"),
+            app_update_endpoint("pre-release"),
             "https://screenpipe.com/api/app-update/pre-release/{{target}}-{{arch}}/{{current_version}}"
         );
     }
@@ -2793,70 +2923,68 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hidden_ui_forces_auto_update_on_even_when_setting_off() {
-        // a "run hidden" device has no banner/settings to update otherwise — it
-        // must auto-update or it's stranded forever (self-update mode)
-        assert!(resolve_auto_update_enabled(false, true, false));
-        assert!(resolve_auto_update_enabled(true, true, false));
+    fn workspace_defaults_control_hidden_and_locked_automatic_installs() {
+        let mut settings = SettingsStore::default();
+        for mode in ["screenpipe", "manual", "mdm", "auto_detect"] {
+            for default in [false, true] {
+                for employee_override in [false, true] {
+                    settings.auto_update = !default;
+                    settings.extra.insert(
+                        "enterpriseAppUpdatePolicy".into(),
+                        serde_json::json!({
+                            "mode": mode,
+                            "default_auto_update": default,
+                            "allow_employee_override": employee_override,
+                        }),
+                    );
+                    assert_eq!(
+                        enterprise_auto_update_enabled(&settings, true),
+                        mode == "screenpipe" && default,
+                    );
+                    assert_eq!(
+                        enterprise_auto_update_enabled(&settings, false),
+                        mode == "screenpipe" && (default != employee_override),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn visible_ui_respects_the_stored_setting() {
-        assert!(!resolve_auto_update_enabled(false, false, false));
-        assert!(resolve_auto_update_enabled(true, false, false));
-    }
-
-    #[test]
-    fn mdm_managed_updates_are_never_forced_even_when_hidden() {
-        // updates managed by Intune/MDM (or manual): the in-app updater is
-        // intentionally off so it doesn't fight the external manager — hidden
-        // must NOT override that.
-        assert!(!resolve_auto_update_enabled(false, true, true));
-        // and an explicitly-on setting is still honored
-        assert!(resolve_auto_update_enabled(true, true, true));
-    }
-
-    #[test]
-    fn persistent_enterprise_package_uses_privileged_updates_when_self_managed() {
+    fn only_explicit_screenpipe_mode_selects_an_updater_transport() {
+        for persistence in [false, true] {
+            for machine_updater in [false, true] {
+                for mode in [
+                    None,
+                    Some("auto_detect"),
+                    Some("manual"),
+                    Some("mdm"),
+                    Some("unknown"),
+                ] {
+                    assert_eq!(
+                        enterprise_update_route_for(mode, persistence, machine_updater),
+                        EnterpriseUpdateRoute::ExternalManager,
+                    );
+                }
+            }
+        }
         assert_eq!(
-            enterprise_update_route_for(None, false, true),
-            EnterpriseUpdateRoute::PersistentPackage
+            enterprise_update_route_for(Some("screenpipe"), false, false),
+            EnterpriseUpdateRoute::Tauri,
         );
         assert_eq!(
             enterprise_update_route_for(Some("screenpipe"), false, true),
-            EnterpriseUpdateRoute::PersistentPackage
+            EnterpriseUpdateRoute::MachineService,
         );
-        assert_eq!(
-            enterprise_update_route_for(Some("auto_detect"), false, true),
-            EnterpriseUpdateRoute::PersistentPackage
-        );
-        assert_eq!(
-            enterprise_update_route_for(Some("auto_detect"), true, true),
-            EnterpriseUpdateRoute::ExternalManager
-        );
-        assert_eq!(
-            enterprise_update_route_for(Some("manual"), false, true),
-            EnterpriseUpdateRoute::ExternalManager
-        );
-    }
-
-    #[test]
-    fn ordinary_enterprise_update_policy_is_unchanged() {
-        assert_eq!(
-            enterprise_update_route_for(None, false, false),
-            EnterpriseUpdateRoute::Tauri
-        );
+        // Persistence package always wins if both booleans were ever passed,
+        // keeping persistent and on-demand update transports strictly disjoint.
         assert_eq!(
             enterprise_update_route_for(Some("screenpipe"), true, false),
-            EnterpriseUpdateRoute::Tauri
+            EnterpriseUpdateRoute::PersistentPackage,
         );
         assert_eq!(
-            enterprise_update_route_for(Some("auto_detect"), true, false),
-            EnterpriseUpdateRoute::ExternalManager
-        );
-        assert_eq!(
-            enterprise_update_route_for(Some("manual"), false, false),
-            EnterpriseUpdateRoute::ExternalManager
+            enterprise_update_route_for(Some("screenpipe"), true, true),
+            EnterpriseUpdateRoute::PersistentPackage,
         );
     }
 

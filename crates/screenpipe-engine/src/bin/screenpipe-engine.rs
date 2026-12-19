@@ -741,6 +741,10 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
                     map.insert("use_all_monitors".into(), json!(config.use_all_monitors));
                     map.insert("languages".into(), json!(config.languages));
                     map.insert("use_pii_removal".into(), json!(config.use_pii_removal));
+                    map.insert(
+                        "pii_removal_scope".into(),
+                        json!(format!("{:?}", config.pii_removal_scope)),
+                    );
                     map.insert("disable_vision".into(), json!(config.disable_vision));
                     map.insert("vad_engine".into(), json!("Silero"));
                     map.insert("enable_sync".into(), json!(record_args.enable_sync));
@@ -1069,7 +1073,7 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
     let resource_reporter = ResourceTelemetryReporter::new(config.analytics_enabled);
     resource_reporter.start_monitoring(
         Duration::from_secs(30),
-        Some(screenpipe_engine::telemetry_reporting::CLI_DIAGNOSTIC_REPORT_INTERVAL),
+        Some(screenpipe_engine::telemetry_reporting::RESOURCE_DIAGNOSTIC_REPORT_INTERVAL),
     );
 
     // Initialize analytics for API tracking
@@ -1204,7 +1208,8 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
     let ignored_windows_clone = config.ignored_windows.clone();
     let included_windows_clone = config.included_windows.clone();
     // Create UI recorder config early before cli is moved
-    let ui_recorder_config = config.to_ui_recorder_config();
+    let mut ui_recorder_config = config.to_ui_recorder_config();
+    ui_recorder_config.pii_removal_scope = config.pii_removal_scope;
 
     // Meeting detection uses app focus + audio RMS only (no transcription needed).
     // It still needs audio capture enabled; otherwise the UI scanner has no useful
@@ -1503,7 +1508,7 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
         config.disable_vision,
         config.disable_audio,
         audio_manager.clone(),
-        config.use_pii_removal,
+        config.pii_removal_scope,
         config.video_quality.clone(),
     );
     server.diagnostic_shutdown = resource_reporter.shutdown_handle();
@@ -1774,8 +1779,8 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
         config.analytics_enabled
     );
     println!(
-        "│ use pii removal        │ {:<34} │",
-        config.use_pii_removal
+        "│ pii removal scope      │ {:<34} │",
+        format!("{:?}", config.pii_removal_scope)
     );
     println!(
         "│ use all monitors       │ {:<34} │",
@@ -2192,9 +2197,9 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
     if config.async_pii_redaction {
         use screenpipe_redact::{
             adapters::{
+                nitro::{NitroConfig, NitroRedactor},
                 onnx::{OnnxConfig, OnnxRedactor},
                 opf::{OpfAdapter, OpfConfig},
-                tinfoil::{TinfoilConfig, TinfoilRedactor},
             },
             pipeline::{Pipeline, PipelineConfig},
             worker::{RedactColumns, Worker, WorkerConfig, ALL_TARGET_TABLES},
@@ -2204,27 +2209,13 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
 
         info!("starting async PII reconciliation worker (destructive overwrite of source columns)");
 
-        // Pipeline: regex pre-pass + AI fallback. Regex catches
-        // structural PII deterministically and on-device. AI step
-        // resolves to (preference order):
-        //   1. v45_phase3 ONNX (xlm-roberta-base fine-tune, INT8, ~278 MB,
-        //      9 ms p50 on CPU, CoreML on macOS / DirectML on Windows
-        //      via the redact-onnx-* CI feature). First run downloads
-        //      from huggingface.co/screenpipe/pii-redactor under
-        //      v45_phase3_onnx/. Same checkpoint the Tinfoil container
-        //      and the desktop app's own worker use, so outputs match
-        //      across surfaces.
-        //   2. Legacy opf-rs (candle, OPF v6, ~74 ms p50 on Mac CPU,
-        //      ~2.8 GB) if v45 ONNX isn't compiled in or the download
-        //      fails.
-        //   3. Tinfoil confidential-compute enclave when TINFOIL_*
-        //      env vars are set and both local adapters are unavailable.
-        //   4. Regex-only otherwise (still destructive — overwrites
-        //      regex-redacted text into the source columns).
+        // Cloud is explicit. Local model failures never authorize remote inference.
         let pool = db.pool.clone();
         let frame_storage_db = Arc::clone(&db);
         let writer = db.coordinated_writer();
         let labels = config.pii_redaction_labels.clone();
+        let use_nitro =
+            screenpipe_redact::adapters::nitro::is_cloud_backend(config.pii_backend.as_str());
         let database_error_hook = redact_database_error_hook.clone();
         // Consistent-pseudonym tokens (issue #4206), opt-in. Loads (or
         // creates on first run) the per-install key under the data dir;
@@ -2249,70 +2240,63 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
         tokio::spawn(async move {
             // Per-label allow-list from the `piiRedactionLabels` setting
             // (default ["secret"]). Local adapters filter client-side via
-            // this policy; the env-gated tinfoil fallback forwards the
+            // this policy; the remote adapter forwards the
             // raw labels so the enclave filters server-side.
             let policy = TextRedactionPolicy::from_labels(&labels);
-            info!(
-                "fetching v45 phase 3 ONNX text redactor (~278 MB INT8 on first run, \
-                 cached at ~/.screenpipe/models/v45_phase3_onnx/)"
-            );
-            let pipeline = match OnnxRedactor::load_or_download(OnnxConfig::default()).await {
-                Ok(adapter) => {
-                    info!(
-                        "text-PII AI step: local v45_phase3 ONNX — same checkpoint as the \
-                         desktop app + Tinfoil container, sub-10 ms p50 on CPU"
-                    );
-                    let ai: Arc<dyn Redactor> = Arc::new(adapter);
-                    Pipeline::regex_then_ai(
-                        ai,
-                        PipelineConfig {
-                            policy: policy.clone(),
-                            ..Default::default()
-                        },
-                    )
-                }
-                Err(onnx_err) => {
-                    tracing::warn!(
-                        "couldn't load v45 phase 3 ONNX redactor ({onnx_err}); falling back \
+            let pipeline = if use_nitro {
+                info!("text-PII AI step: nitro CPU enclave (pii_backend=nitro)");
+                let ai: Arc<dyn Redactor> = Arc::new(NitroRedactor::new(NitroConfig {
+                    labels: labels.clone(),
+                    ..Default::default()
+                }));
+                Pipeline::regex_then_ai(
+                    ai,
+                    PipelineConfig {
+                        policy: policy.clone(),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                info!(
+                    "fetching v45 phase 3 ONNX text redactor (~278 MB INT8 on first run, \
+                     cached at ~/.screenpipe/models/v45_phase3_onnx/)"
+                );
+                match OnnxRedactor::load_or_download(OnnxConfig::default()).await {
+                    Ok(adapter) => {
+                        info!(
+                            "text-PII AI step: local v45_phase3 ONNX — same checkpoint as the \
+                         desktop app + Nitro container, sub-10 ms p50 on CPU"
+                        );
+                        let ai: Arc<dyn Redactor> = Arc::new(adapter);
+                        Pipeline::regex_then_ai(
+                            ai,
+                            PipelineConfig {
+                                policy: policy.clone(),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    Err(onnx_err) => {
+                        tracing::warn!(
+                            "couldn't load v45 phase 3 ONNX redactor ({onnx_err}); falling back \
                          to OPF v6 candle"
-                    );
-                    info!(
-                        "fetching local OPF v6 checkpoint (~2.8 GB on first run, cached at \
+                        );
+                        info!(
+                            "fetching local OPF v6 checkpoint (~2.8 GB on first run, cached at \
                          ~/.screenpipe/models/opf-v6/)"
-                    );
-                    match OpfAdapter::load_or_download(OpfConfig::default()).await {
-                        Ok(adapter) => {
-                            info!(
-                                "text-PII AI step: local opf-rs (candle) fallback — lazy load \
-                                 on first batch, idle-unload after 60s of no work"
-                            );
-                            // Wrap in Arc first so we can spawn the idle
-                            // unloader (which needs `Arc<Self>`) and still
-                            // hand the same Arc to the Pipeline.
-                            let adapter = Arc::new(adapter);
-                            let _unloader = Arc::clone(&adapter).spawn_idle_unloader();
-                            let ai: Arc<dyn Redactor> = adapter;
-                            Pipeline::regex_then_ai(
-                                ai,
-                                PipelineConfig {
-                                    policy: policy.clone(),
-                                    ..Default::default()
-                                },
-                            )
-                        }
-                        Err(e) => {
-                            if std::env::var("TINFOIL_API_KEY").is_ok()
-                                || std::env::var("TINFOIL_BASE_URL").is_ok()
-                            {
+                        );
+                        match OpfAdapter::load_or_download(OpfConfig::default()).await {
+                            Ok(adapter) => {
                                 info!(
-                                    "text-PII AI step: tinfoil enclave (local adapters \
-                                     unavailable: opf-rs={e})"
+                                    "text-PII AI step: local opf-rs (candle) fallback — lazy load \
+                                 on first batch, idle-unload after 60s of no work"
                                 );
-                                let ai: Arc<dyn Redactor> =
-                                    Arc::new(TinfoilRedactor::new(TinfoilConfig {
-                                        labels: labels.clone(),
-                                        ..Default::default()
-                                    }));
+                                // Wrap in Arc first so we can spawn the idle
+                                // unloader (which needs `Arc<Self>`) and still
+                                // hand the same Arc to the Pipeline.
+                                let adapter = Arc::new(adapter);
+                                let _unloader = Arc::clone(&adapter).spawn_idle_unloader();
+                                let ai: Arc<dyn Redactor> = adapter;
                                 Pipeline::regex_then_ai(
                                     ai,
                                     PipelineConfig {
@@ -2320,11 +2304,10 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
                                         ..Default::default()
                                     },
                                 )
-                            } else {
+                            }
+                            Err(e) => {
                                 tracing::warn!(
-                                    "text-PII AI step disabled — both v45 ONNX and opf-rs \
-                                     unavailable ({e}), and no TINFOIL_* env vars set. Worker \
-                                     will run regex-only."
+                                    "local text-PII models unavailable ({e}), running regex-only"
                                 );
                                 Pipeline::regex_only_with_policy(policy.clone())
                             }
@@ -2333,8 +2316,10 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
                 }
             };
             // Opt-in pseudonym tokens (no-op when `pseudonymizer` is None
-            // or the adapter is span-less, i.e. tinfoil).
+            // or the adapter is span-less, i.e. nitro).
             let pipeline = pipeline.with_pseudonyms(pseudonymizer);
+            let search_filter_arc =
+                (!use_nitro).then(|| Arc::new(pipeline.with_all_pii_policy()) as Arc<dyn Redactor>);
             let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
 
             // WHICH columns to scrub, from the `piiRedactionColumns` setting
@@ -2347,6 +2332,7 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
                 columns,
                 ..Default::default()
             };
+            screenpipe_engine::privacy_filter::set_global_local_redactor(search_filter_arc);
             let _worker_handle = Worker::new_with_writer(pool, writer, pipeline_arc, worker_cfg)
                 .with_frame_storage(frame_storage_db)
                 .with_database_error_hook(database_error_hook)
@@ -2366,25 +2352,32 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
     if !config.async_image_pii_redaction {
         info!(
             "image-PII worker skipped at startup — async_image_pii_redaction=false. \
-             rfdetr_v9 model (~108 MB) will NOT be downloaded or loaded. \
+             rfdetr_v130a + pii_role_fusion_v4 (~37 MiB) will NOT be downloaded or loaded. \
              Toggle via Settings → Privacy → AI PII removal."
         );
     }
     if config.async_image_pii_redaction {
+        use screenpipe_redact::adapters::nitro_image::{NitroImageConfig, NitroImageRedactor};
         use screenpipe_redact::adapters::rfdetr::{RfdetrConfig, RfdetrRedactor};
         use screenpipe_redact::image::worker::{ImageWorker, ImageWorkerConfig};
         use screenpipe_redact::{ImageRedactionPolicy, ImageRedactor};
         use std::sync::Arc;
 
-        // The desktop app intentionally uses the ONNX image redactor for
-        // local mode. Keep the standalone CLI on that same stable path by
-        // default: the MLX RF-DETR port is still experimental and can crash
-        // the process while reconciling large frame backlogs. Developers can
-        // still opt in while iterating on that runtime.
+        let use_nitro =
+            screenpipe_redact::adapters::nitro::is_cloud_backend(config.pii_backend.as_str());
+
         #[allow(unused_mut)]
-        let mut detector_arc: Option<Arc<dyn ImageRedactor>> = None;
+        let mut detector_arc: Option<Arc<dyn ImageRedactor>> = if use_nitro {
+            info!("image-PII detector: nitro CPU enclave (pii_backend=nitro)");
+            Some(Arc::new(NitroImageRedactor::new(NitroImageConfig {
+                labels: config.pii_redaction_labels.clone(),
+                ..Default::default()
+            })) as Arc<dyn ImageRedactor>)
+        } else {
+            None
+        };
         #[cfg(all(feature = "rfdetr-mlx", target_os = "macos", target_arch = "aarch64"))]
-        {
+        if !use_nitro {
             if std::env::var_os("SCREENPIPE_ENABLE_EXPERIMENTAL_RFDETR_MLX").is_some() {
                 use screenpipe_redact::adapters::rfdetr_mlx::{RfdetrMlxConfig, RfdetrMlxRedactor};
                 let mlx_cfg = RfdetrMlxConfig::default();
@@ -2433,8 +2426,8 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
                     // redactor (if enabled) keeps running.
                     tracing::warn!(
                         "image-PII redaction enabled but couldn't load model; skipping: {e}. \
-                         check network reachability to huggingface.co or pre-stage \
-                         rfdetr_v9.onnx at ~/.screenpipe/models/."
+                         check network reachability or pre-stage \
+                         rfdetr_v130a.onnx (+ optional pii_role_fusion_v4.onnx) at ~/.screenpipe/models/."
                     );
                 }
             }

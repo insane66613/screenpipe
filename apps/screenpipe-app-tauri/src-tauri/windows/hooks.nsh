@@ -775,12 +775,19 @@
   InitPluginsDir
 
   DetailPrint "Stopping screenpipe processes..."
-  nsExec::ExecToLog 'taskkill /F /T /IM screenpipe.exe'
+  ; Disable WOW64 FS redirection so taskkill resolves to the real 64-bit System32
+  ; and can inspect/terminate 64-bit process trees.
+  ; Resolve taskkill by absolute path, like the PowerShell calls below. A bare
+  ; name is searched in the installer's own directory before System32, so a
+  ; same-named binary dropped next to the installer would run in its place.
+  ${DisableX64FSRedirection}
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM screenpipe.exe'
   Pop $0
   DetailPrint "taskkill screenpipe.exe: $0"
-  nsExec::ExecToLog 'taskkill /F /T /IM screenpipe-app.exe'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM screenpipe-app.exe'
   Pop $0
   DetailPrint "taskkill screenpipe-app.exe: $0"
+  ${EnableX64FSRedirection}
 
   ; Stop any remaining process running from this install directory, including
   ; the bundled Bun sidecar. Use CIM ExecutablePath instead of Get-Process.Path:
@@ -796,7 +803,7 @@
   FileOpen $1 "$PLUGINSDIR\screenpipe-kill.ps1" w
   IfErrors ${_SP_SKIP}
     FileWriteUTF16LE /BOM $1 '$$d = "$INSTDIR"; if (-not $$d.EndsWith([char]92)) { $$d = $$d + [char]92 }$\r$\n'
-    FileWriteUTF16LE $1 'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.ToLower().StartsWith($$d.ToLower()) -and $$_.Name -ne "uninstall.exe" } | ForEach-Object { $$p = $$_.ProcessId; Stop-Process -Id $$p -Force -ErrorAction SilentlyContinue; Wait-Process -Id $$p -Timeout 5 -ErrorAction SilentlyContinue }$\r$\n'
+    FileWriteUTF16LE $1 'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.ToLower().StartsWith($$d.ToLower()) -and $$_.Name -notin @("uninstall.exe", "screenpipe-updater.exe") } | ForEach-Object { $$p = $$_.ProcessId; Stop-Process -Id $$p -Force -ErrorAction SilentlyContinue; Wait-Process -Id $$p -Timeout 5 -ErrorAction SilentlyContinue }$\r$\n'
     FileClose $1
     DetailPrint "Stopping processes from $INSTDIR..."
     ; Disable WOW64 FS redirection so System32 resolves to the real 64-bit dir.
@@ -951,6 +958,7 @@
   !insertmacro _SP_ClearLockedFile "bun.exe"
   !insertmacro _SP_ClearLockedFile "screenpipe.exe"
   !insertmacro _SP_ClearLockedFile "screenpipe-app.exe"
+  !insertmacro _SP_ClearLockedFile "screenpipe-updater.exe"
   !insertmacro _SP_ClearLockedFile "${SCREENPIPE_USER_MAIN_BINARY}"
   !insertmacro _SP_ClearLockedFile "ffmpeg.exe"
   !insertmacro _SP_ClearLockedFile "ffprobe.exe"
@@ -976,6 +984,26 @@
       Abort "persistence service installation failed"
     ${EndIf}
     CreateShortcut "$SMPROGRAMS\Remove Screenpipe Enterprise Persistence.lnk" "$INSTDIR\remove-screenpipe-persistence.exe"
+  !else
+    !ifdef SCREENPIPE_CUSTOM_ENTERPRISE_INSTALLER
+      ; Only system-level installs (/SPALLUSERS, "For all users", LocalSystem,
+      ; or an already enrolled updater installation) register the dormant
+      ; OnDemand ScreenpipeUpdater service. Per-user installs never register it.
+      ReadEnvStr $2 "ProgramData"
+      ${If} $InstallScope == "all"
+      ${AndIf} ${FileExists} "$INSTDIR\screenpipe-updater.exe"
+        ${If} $ExplicitAllUsers = 1
+        ${OrIf} ${FileExists} "$2\screenpipe\updater\enabled"
+          DetailPrint "Registering on-demand Screenpipe update service..."
+          nsExec::ExecToLog /TIMEOUT=30000 '"$INSTDIR\screenpipe-updater.exe" install'
+          Pop $0
+          ${If} $0 != 0
+            MessageBox MB_OK|MB_ICONSTOP "Setup could not register the Screenpipe update service (exit $0)." /SD IDOK
+            Abort "machine updater registration failed"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    !endif
   !endif
 !macroend
 
@@ -990,6 +1018,22 @@
         Abort "persistence service removal failed"
       ${EndIf}
     ${EndIf}
+  !else
+    !ifdef SCREENPIPE_CUSTOM_ENTERPRISE_INSTALLER
+      ReadEnvStr $2 "ProgramData"
+      ${If} $UpdateMode <> 1
+      ${AndIf} ${FileExists} "$INSTDIR\screenpipe-updater.exe"
+      ${AndIf} ${FileExists} "$2\screenpipe\updater\enabled"
+      ${AndIf} $InstalledMainBinaryName == "${MAINBINARYNAME}.exe"
+        DetailPrint "Removing on-demand Screenpipe update service..."
+        nsExec::ExecToLog /TIMEOUT=30000 '"$INSTDIR\screenpipe-updater.exe" remove'
+        Pop $0
+        ${If} $0 != 0
+          MessageBox MB_OK|MB_ICONSTOP "Uninstall could not remove the Screenpipe update service (exit $0)." /SD IDOK
+          Abort "machine updater removal failed"
+        ${EndIf}
+      ${EndIf}
+    !endif
   !endif
   !insertmacro _SP_KillProcesses
 !macroend

@@ -8,7 +8,7 @@
 //!
 //! Two distinct concerns:
 //!   1. **Free-text PII** (logs + chat) → the crate's `Pipeline` (regex pre-pass
-//!      for structural PII + known-secret shapes, then the Tinfoil enclave model
+//!      for structural PII + known-secret shapes, then the Nitro enclave model
 //!      for contextual PII like names). This is the single source of truth for
 //!      text redaction.
 //!   2. **Config secrets by key name** (the settings JSON) → a deterministic
@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
 use screenpipe_redact::{
-    adapters::tinfoil::{TinfoilConfig, TinfoilRedactor},
+    adapters::nitro::{NitroConfig, NitroRedactor},
     Pipeline, Redactor, SpanLabel, TextRedactionPolicy,
 };
 use serde_json::Value;
@@ -36,7 +36,7 @@ use tokio::time::{timeout_at, Instant};
 use tracing::{info, warn};
 
 /// Per-chunk target size. ~1.8KB keeps each enclave request in the
-/// single-digit-seconds range (per the Tinfoil adapter's latency notes).
+/// single-digit-seconds range (per the Nitro adapter's latency notes).
 const CHUNK_BYTES: usize = 1800;
 /// Contextual enclave redaction is best-effort enrichment after the complete
 /// local pass below. Keep it short enough that clicking "send" stays responsive.
@@ -47,7 +47,7 @@ const ENCLAVE_CONCURRENCY: usize = 4;
 
 /// Cloud model used only after the full deterministic pass has made every
 /// chunk safe to fall back to unchanged.
-static CLOUD: OnceCell<Arc<TinfoilRedactor>> = OnceCell::const_new();
+static CLOUD: OnceCell<Arc<NitroRedactor>> = OnceCell::const_new();
 /// Local deterministic pass used past the budget / when the enclave errors.
 static REGEX: OnceCell<Arc<Pipeline>> = OnceCell::const_new();
 
@@ -71,7 +71,7 @@ fn feedback_policy() -> TextRedactionPolicy {
     }
 }
 
-fn cloud_redactor() -> Arc<TinfoilRedactor> {
+fn cloud_redactor() -> Arc<NitroRedactor> {
     let labels = [
         "person",
         "email",
@@ -86,7 +86,7 @@ fn cloud_redactor() -> Arc<TinfoilRedactor> {
     .iter()
     .map(|s| s.to_string())
     .collect::<Vec<_>>();
-    Arc::new(TinfoilRedactor::new(TinfoilConfig {
+    Arc::new(NitroRedactor::new(NitroConfig {
         labels,
         ..Default::default()
     }))
@@ -98,7 +98,7 @@ fn regex_pipeline() -> Arc<Pipeline> {
 
 /// Does this settings field name hold a credential? Broad on purpose — better
 /// to over-redact a config value than leak a key.
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     [
         "apikey",
@@ -241,16 +241,34 @@ async fn enrich_chunks_with_deadline(
 /// Deterministic, on-device redaction for unattended diagnostic uploads.
 ///
 /// Unlike the manual feedback flow below, this boundary never sends raw text
-/// to the Tinfoil enclave. The complete bounded bundle is processed in one
+/// to the Nitro enclave. The complete bounded bundle is processed in one
 /// local pass so a secret cannot straddle independently-redacted chunks.
 pub(crate) async fn redact_diagnostics_locally(text: String) -> Result<String, String> {
-    let regex = REGEX.get_or_init(|| async { regex_pipeline() }).await;
-    let redacted = redact_one(regex, regex, &text).await;
+    let bytes = text.len();
+    let redacted = redact_support_log_text(&text).await;
     info!(
         "diagnostic redaction: local regex pass completed ({} input bytes)",
-        text.len()
+        bytes
     );
     Ok(redacted)
+}
+
+/// Share the on-device scrubber with live logs without emitting a log per field.
+pub(crate) async fn redact_support_log_text(text: &str) -> String {
+    // These headers can appear in transport diagnostics. Suppress their values
+    // even when the credential has no known secret format.
+    static TRANSPORT_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?im)^((?:x-license-key|proxy-authorization)\s*[:=]\s*)[^\r\n]*")
+            .expect("static transport-secret regex")
+    });
+    static URL_QUERIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(https?://[^\s?#]+)\?[^\s]+")
+            .expect("static diagnostic URL-query regex")
+    });
+    let text = TRANSPORT_SECRETS.replace_all(text, "$1[REDACTED]");
+    let text = URL_QUERIES.replace_all(&text, "$1?[REDACTED]");
+    let regex = REGEX.get_or_init(|| async { regex_pipeline() }).await;
+    redact_one(regex, regex, &text).await
 }
 
 /// Redact a feedback bundle for upload.
@@ -284,7 +302,7 @@ pub async fn redact_pii_for_feedback(
         enrich_chunks_with_deadline(cloud, chunks, ENCLAVE_BUDGET, ENCLAVE_CONCURRENCY).await;
 
     info!(
-        "feedback redaction: {cloud_chunks}/{total} chunks enriched via Tinfoil, rest kept from local regex ({}ms; {} workers)",
+        "feedback redaction: {cloud_chunks}/{total} chunks enriched via Nitro, rest kept from local regex ({}ms; {} workers)",
         start.elapsed().as_millis(),
         ENCLAVE_CONCURRENCY,
     );
@@ -436,6 +454,9 @@ mod tests {
             "database postgres://operator:hunter2@db.internal/prod\n",
             "proxy https://service:password@example.com/private\n",
             "Authorization: Bearer abcdef1234567890\n",
+            "Proxy-Authorization: Basic proxy-scheme-credential-sentinel\n",
+            "Proxy-Authorization=Negotiate proxy-negotiate-sentinel\n",
+            "X-License-Key: license-sentinel\n",
             "api_key=deadbeef password=hunter2\n",
             "screenpipe://auth?api_key=eyJhbGciOiJIUzI1NiJ9.fake-signature&source=email"
         )
@@ -446,6 +467,9 @@ mod tests {
         assert!(!redacted.contains("operator:hunter2"));
         assert!(!redacted.contains("service:password"));
         assert!(!redacted.contains("abcdef1234567890"));
+        assert!(!redacted.contains("proxy-scheme-credential-sentinel"));
+        assert!(!redacted.contains("proxy-negotiate-sentinel"));
+        assert!(!redacted.contains("license-sentinel"));
         assert!(!redacted.contains("deadbeef"));
         assert!(!redacted.contains("hunter2"));
         assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9.fake-signature"));
@@ -453,238 +477,14 @@ mod tests {
     }
 }
 
-// Strict contribution redaction uses the enclave's overlapping token windows.
-static CONTRIBUTION_REDACTION: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../lib/trajectories/redaction-contract.json"
-    ))
-    .expect("valid bundled contribution redaction contract")
-});
-
-fn contribution_fits_enclave(text: &str) -> bool {
-    !text.trim().is_empty()
-        && text.chars().count()
-            + CONTRIBUTION_REDACTION["prefix"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count()
-            <= CONTRIBUTION_REDACTION["maxInputCharacters"]
-                .as_u64()
-                .unwrap() as usize
-}
-
-/// Strict contribution redaction. No regex-only fallback, no content-bearing
-/// errors, no capture settings, and no chunk boundaries through identifiers.
-#[tauri::command]
-#[specta::specta]
-pub async fn redact_workflow_contribution(text: String) -> Result<String, String> {
-    // privacy-filter/server.py MAX_INPUT_CHARS=100000, including our prefix.
-    // The old 1800-byte gate predates the enclave's overflowing token windows.
-    if !contribution_fits_enclave(&text) {
-        return Err(format!("redaction_input_boundary: actual={} threshold={} units=characters (including prefix); split the contribution before retrying",
-            text.chars().count() + CONTRIBUTION_REDACTION["prefix"].as_str().unwrap().chars().count(),
-            CONTRIBUTION_REDACTION["maxInputCharacters"]));
-    }
-    let redactor = TinfoilRedactor::new(TinfoilConfig {
-        // Pin the production attestation identity; do not honor local overrides.
-        enclave: Some("pii.screenpipe.containers.tinfoil.dev".into()),
-        repo: Some("screenpipe/privacy-filter".into()),
-        labels: [
-            "person",
-            "email",
-            "phone",
-            "address",
-            "url",
-            "company",
-            "repo",
-            "handle",
-            "channel",
-            "id",
-            "date",
-            "secret",
-            "sensitive",
-        ]
-        .iter()
-        .map(|label| (*label).to_owned())
-        .collect(),
-        timeout: Some(Duration::from_secs(20)),
-        ..Default::default()
-    });
-    strict_workflow_redaction(&redactor, &text, Duration::from_secs(25)).await
-}
-
-async fn strict_workflow_redaction(
-    redactor: &dyn Redactor,
-    text: &str,
-    budget: Duration,
-) -> Result<String, String> {
-    // The common adapter bypasses very short input. A fixed context prefix
-    // ensures even a short name is submitted to the enclave for classification.
-    let prefix = CONTRIBUTION_REDACTION["prefix"].as_str().unwrap();
-    let input = format!("{prefix}{text}");
-    let output = tokio::time::timeout(budget, redactor.redact(&input))
-        .await
-        .map_err(|_| "redaction_timeout".to_string())?
-        .map_err(|error| match error {
-            screenpipe_redact::RedactError::HttpStatus { status, .. } => {
-                format!("redaction_http_{}", status.as_u16())
-            }
-            screenpipe_redact::RedactError::Runtime(message)
-                if message.contains("Certificate fingerprint mismatch") =>
-            {
-                "redaction_certificate_mismatch".into()
-            }
-            screenpipe_redact::RedactError::Runtime(message) if message.contains("attestation") => {
-                "redaction_attestation".into()
-            }
-            _ => "redaction_runtime".into(),
-        })?;
-    let redacted = output
-        .redacted
-        .strip_prefix(prefix)
-        .unwrap_or(&output.redacted)
-        .trim();
-    if redacted.is_empty() {
-        return Err("Invalid redaction result".into());
-    }
-    Ok(redacted.to_owned())
-}
-
 #[cfg(test)]
-mod workflow_contribution_tests {
-    use super::*;
-    use async_trait::async_trait;
-    use screenpipe_redact::{RedactError, RedactionOutput};
-    struct FakeRedactor(&'static str);
-    #[async_trait]
-    impl Redactor for FakeRedactor {
-        fn name(&self) -> &str {
-            "fake"
-        }
-        fn version(&self) -> u32 {
-            1
-        }
-        async fn redact_batch(
-            &self,
-            texts: &[String],
-        ) -> Result<Vec<RedactionOutput>, RedactError> {
-            assert!(texts[0].starts_with("Workflow message:\n"));
-            assert!(texts[0].chars().count() >= 8);
-            if self.0 == "fail" {
-                return Err(RedactError::Runtime("private input in error".into()));
-            }
-            if self.0 == "hang" {
-                return std::future::pending().await;
-            }
-            Ok(texts
-                .iter()
-                .map(|text| RedactionOutput {
-                    input: text.clone(),
-                    redacted: self.0.into(),
-                    spans: vec![],
-                })
-                .collect())
-        }
-    }
-    #[tokio::test]
-    async fn short_names_are_redacted_without_the_adapters_short_input_bypass() {
-        let result = strict_workflow_redaction(
-            &FakeRedactor("Workflow message:\n[PERSON]"),
-            "Alice",
-            Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(result.unwrap(), "[PERSON]");
-    }
-    #[tokio::test]
-    async fn failure_never_returns_raw_or_regex_fallback_or_sensitive_errors() {
-        let result =
-            strict_workflow_redaction(&FakeRedactor("fail"), "Alice", Duration::from_secs(1)).await;
-        assert_eq!(result.unwrap_err(), "redaction_runtime");
-        assert!(
-            strict_workflow_redaction(&FakeRedactor(""), "Alice", Duration::from_secs(1))
-                .await
-                .is_err()
-        );
-    }
-    #[tokio::test]
-    async fn deadline_is_fail_closed() {
-        let result =
-            strict_workflow_redaction(&FakeRedactor("hang"), "Alice", Duration::from_millis(10))
-                .await;
-        assert_eq!(result.unwrap_err(), "redaction_timeout");
-    }
-    #[tokio::test]
-    async fn oversized_and_empty_messages_never_contact_the_enclave() {
-        assert!(redact_workflow_contribution(" ".into()).await.is_err());
-        assert!(redact_workflow_contribution("a".repeat(100000))
-            .await
-            .is_err());
-    }
-    #[test]
-    fn contribution_boundary_counts_unicode_characters_including_prefix() {
-        let max = CONTRIBUTION_REDACTION["maxInputCharacters"]
-            .as_u64()
-            .unwrap() as usize
-            - CONTRIBUTION_REDACTION["prefix"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count();
-        assert!(contribution_fits_enclave(&"a".repeat(max - 1)));
-        assert!(contribution_fits_enclave(&"💬".repeat(max)));
-        assert!(!contribution_fits_enclave(&"a".repeat(max + 1)));
-    }
-    #[tokio::test]
-    async fn full_redaction_output_is_not_rejected_by_the_old_eight_kilobyte_gate() {
-        let output: &'static str = Box::leak("[REDACTED]".repeat(1000).into_boxed_str());
-        let result = strict_workflow_redaction(
-            &FakeRedactor(output),
-            "Full workflow",
-            Duration::from_secs(1),
-        )
+#[tokio::test]
+#[ignore = "uses production Nitro with synthetic feedback"]
+async fn nitro_production_feedback() {
+    let text = "Contact Alice Smith at alice.smith@example.com or 415-555-0123.";
+    let output = redact_pii_for_feedback(text.into(), "{}".into())
         .await
         .unwrap();
-        assert_eq!(result, output);
-    }
-
-    /// Bounded synthetic-data smoke eval through the exact production command.
-    /// Run explicitly; ordinary tests never depend on the live enclave.
-    #[tokio::test]
-    #[ignore = "requires the live attested Tinfoil enclave"]
-    async fn live_workflow_contribution_redaction_eval() {
-        let cases: &[(&str, &[&str])] = &[
-            ("Alice", &["Alice"]),
-            (
-                "Send the invoice to alice@example.com or call 415-555-0142.",
-                &["alice@example.com", "415-555-0142"],
-            ),
-            (
-                "The customer Marcus Chen lives at 123 Maple Street, Springfield.",
-                &["Marcus Chen", "123 Maple Street"],
-            ),
-            (
-                "My password is hunter2 and my API key is sk-test-synthetic-0123456789abcdef.",
-                &["hunter2", "sk-test-synthetic-0123456789abcdef"],
-            ),
-            (
-                "Contact Zoë Martin at zoe@example.org to review the workflow.",
-                &["Zoë Martin", "zoe@example.org"],
-            ),
-        ];
-        for (index, (input, sensitive)) in cases.iter().enumerate() {
-            let output = redact_workflow_contribution((*input).into())
-                .await
-                .unwrap_or_else(|error| panic!("live case {index}: {error}"));
-            assert!(!output.trim().is_empty(), "empty live case {index}");
-            for value in *sensitive {
-                assert!(
-                    !output.to_lowercase().contains(&value.to_lowercase()),
-                    "sensitive value survived live case {index}"
-                );
-            }
-            println!("live workflow redaction case {index}: passed");
-        }
-    }
+    assert!(output.contains("[PERSON]") && output.contains("[EMAIL]"));
+    assert!(!output.contains("Alice Smith") && !output.contains("alice.smith@example.com"));
 }

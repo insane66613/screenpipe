@@ -179,6 +179,7 @@ pub struct AppState {
     pub ws_connection_count: Arc<AtomicUsize>,
     /// LRU cache for search results (10x faster for repeated queries)
     pub search_cache: SearchCache,
+    pub starred_intervals: Arc<screenpipe_core::starred_intervals::StarredIntervalStore>,
     pub starred_session_writes: tokio::sync::Mutex<()>,
     pub starred_revision: std::sync::atomic::AtomicU64,
     /// Fail-fast admission for uncached `/search` requests. Cache hits bypass
@@ -188,7 +189,7 @@ pub struct AppState {
     /// When all permits are taken, pipe requests get 503 instead of queueing.
     pub pipe_query_semaphore: Arc<tokio::sync::Semaphore>,
     /// Enable PII removal from text content
-    pub use_pii_removal: bool,
+    pub pii_removal_scope: screenpipe_core::pii_removal::PiiRemovalScope,
     /// Cloud search client for hybrid local + cloud queries
     pub cloud_search: Arc<crate::cloud_search::CloudSearchClient>,
     /// Cloud sync service handle (if enabled via CLI)
@@ -224,14 +225,8 @@ pub struct AppState {
     pub manual_meeting: Arc<tokio::sync::RwLock<Option<i64>>>,
     /// Browser extension bridge — relays JS eval requests to the connected extension
     pub browser_bridge: Arc<crate::routes::browser::BrowserBridge>,
-    /// Registry of every browser the agent can drive — user's real browser via
-    /// the extension, the app-managed owned webview, future remote-CDP backends.
-    /// `GET /connections/browsers` lists what's here.
+    /// Registry of browsers available through `GET /connections/browsers`.
     pub browser_registry: Arc<screenpipe_connect::connections::browser::BrowserRegistry>,
-    /// The owned-browser instance (Tauri-managed webview) registered into
-    /// `browser_registry`. Held separately so the desktop shell can attach a
-    /// transport handle after the engine has started.
-    pub owned_browser: Arc<screenpipe_connect::connections::browser::OwnedBrowser>,
     /// When true, non-localhost requests require Authorization: Bearer <api_key>
     pub api_auth: bool,
     /// The API key to validate against (from SCREENPIPE_API_KEY or auth.json)
@@ -270,7 +265,7 @@ pub struct SCServer {
     screenpipe_dir: PathBuf,
     vision_disabled: bool,
     audio_disabled: bool,
-    use_pii_removal: bool,
+    pii_removal_scope: screenpipe_core::pii_removal::PiiRemovalScope,
     sync_handle: Option<Arc<SyncServiceHandle>>,
     video_quality: String,
     pipe_manager: Option<crate::pipes_api::SharedPipeManager>,
@@ -287,11 +282,6 @@ pub struct SCServer {
     pub mcp_session_access: Option<screenpipe_core::pipes::mcp_access::McpSessionAccessRegistry>,
     /// Shared manual meeting lock — pass in from binary so persister and server share the same state.
     pub manual_meeting: Option<Arc<tokio::sync::RwLock<Option<i64>>>>,
-    /// Owned browser instance — set by the desktop shell so it can attach an
-    /// OwnedWebviewHandle once the Tauri WebviewWindow is created. If unset,
-    /// the engine creates a default unattached instance and owned-browser
-    /// requests return 503 until a handle is wired up.
-    pub owned_browser: Option<Arc<screenpipe_connect::connections::browser::OwnedBrowser>>,
     /// Require auth for remote API access
     pub api_auth: bool,
     /// API key for remote auth validation
@@ -365,7 +355,8 @@ fn is_api_auth_exempt_path(path: &str) -> bool {
         || path == "/connections/browser/pair/start"
         || path == "/connections/browser/pair/status"
         || path == "/notify"
-        || path.starts_with("/pipes/store")
+        || path == "/pipes/store"
+        || path.starts_with("/pipes/store/")
 }
 
 fn is_api_auth_token_authorized(
@@ -389,7 +380,7 @@ impl SCServer {
         vision_disabled: bool,
         audio_disabled: bool,
         audio_manager: Arc<AudioManager>,
-        use_pii_removal: bool,
+        pii_removal_scope: impl Into<screenpipe_core::pii_removal::PiiRemovalScope>,
         video_quality: String,
     ) -> Self {
         let audio_metrics = audio_manager.metrics.clone();
@@ -404,7 +395,7 @@ impl SCServer {
             vision_disabled,
             audio_disabled,
             audio_manager,
-            use_pii_removal,
+            pii_removal_scope: pii_removal_scope.into(),
             sync_handle: None,
             video_quality,
             pipe_manager: None,
@@ -415,7 +406,6 @@ impl SCServer {
             pipe_permissions: Arc::new(DashMap::new()),
             mcp_session_access: None,
             manual_meeting: None,
-            owned_browser: None,
             api_auth: false,
             api_auth_key: None,
             cloud_token: Arc::new(ArcSwap::new(Arc::new(None))),
@@ -846,6 +836,29 @@ impl SCServer {
             });
         }
 
+        let starred_intervals =
+            match screenpipe_core::starred_intervals::StarredIntervalStore::open_async(
+                self.screenpipe_dir.clone(),
+            )
+            .await
+            {
+                Ok(store) => store,
+                Err(e) => {
+                    error!(
+                        "Failed to open starred intervals store in {:?}: {}",
+                        self.screenpipe_dir, e
+                    );
+                    let fallback = std::env::temp_dir().join("screenpipe-starred-fallback");
+                    screenpipe_core::starred_intervals::StarredIntervalStore::open_async(fallback)
+                        .await
+                        .expect("open fallback starred intervals store")
+                }
+            };
+        tokio::spawn(crate::routes::starred::reconcile_starred_intervals_with_db(
+            starred_intervals.clone(),
+            protected_db.clone(),
+        ));
+
         let app_state = Arc::new(AppState {
             db: protected_db.clone(),
             history_access: self.history_access.clone(),
@@ -880,6 +893,7 @@ impl SCServer {
             // Search cache: short-lived and byte-bounded. Search payloads can
             // contain large OCR/audio text blobs, so an entry-count capacity
             // still allowed hundreds of MB of typed + serialized responses.
+            starred_intervals,
             starred_session_writes: tokio::sync::Mutex::new(()),
             starred_revision: std::sync::atomic::AtomicU64::new(0),
             search_cache: MokaCache::builder()
@@ -890,7 +904,7 @@ impl SCServer {
             search_query_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 search_query_concurrency(self.db.pool.options().get_max_connections()),
             )),
-            use_pii_removal: self.use_pii_removal,
+            pii_removal_scope: self.pii_removal_scope,
             // Cloud search client (disabled by default, can be enabled via API)
             cloud_search: Arc::new(crate::cloud_search::CloudSearchClient::new()),
             // Cloud sync service handle (from CLI)
@@ -920,13 +934,6 @@ impl SCServer {
                 .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(None))),
             browser_bridge: crate::routes::browser::BrowserBridge::new(),
             browser_registry: screenpipe_connect::connections::browser::BrowserRegistry::new(),
-            // Reuse the desktop-shell-supplied owned browser if present so its
-            // already-attached OwnedWebviewHandle survives. Otherwise fall back
-            // to a default unattached instance — useful for CLI / tests /
-            // headless deployments.
-            owned_browser: self.owned_browser.clone().unwrap_or_else(
-                screenpipe_connect::connections::browser::OwnedBrowser::default_instance,
-            ),
             api_auth: self.api_auth,
             api_auth_key: self.api_auth_key.clone(),
             cloud_token: self.cloud_token.clone(),
@@ -935,19 +942,10 @@ impl SCServer {
             vision_manager: self.vision_manager.clone(),
         });
 
-        // Populate the registry so /connections/browsers shows both kinds
-        // immediately. The user-browser is wired to the existing bridge;
-        // the owned-browser is a stub until the desktop shell attaches its
-        // OwnedWebviewHandle.
-        {
-            use screenpipe_connect::connections::browser::UserBrowser;
-            let user = UserBrowser::default_instance(app_state.browser_bridge.clone());
-            app_state.browser_registry.register(user).await;
-            app_state
-                .browser_registry
-                .register(app_state.owned_browser.clone())
-                .await;
-        }
+        let user_browser = screenpipe_connect::connections::browser::UserBrowser::default_instance(
+            app_state.browser_bridge.clone(),
+        );
+        app_state.browser_registry.register(user_browser).await;
         spawn_artifact_search_backfill(self.db.clone());
 
         // Restrict CORS to localhost origins (Tauri webview + local development).
@@ -1352,6 +1350,11 @@ impl SCServer {
                 "/data-sync/search",
                 get(crate::routes::data_sync_proxy::search),
             )
+            .route(
+                "/business-team/mcp",
+                axum::routing::post(crate::routes::data_sync_proxy::business_team_mcp)
+                    .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+            )
             // Blocking connect broker for the harness MCP `screenpipe_connect_app`
             // tool: raise the in-chat connect card and wait for the user's answer.
             .route(
@@ -1696,34 +1699,8 @@ impl SCServer {
                             //    an active short-lived pipe token)
                             // 2. screenpipe_auth=<token> cookie (img src, WebSocket)
                             // 3. ?token=<token> query param (fallback)
-                            let header_token = req
-                                .headers()
-                                .get(axum::http::header::AUTHORIZATION)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.strip_prefix("Bearer "))
-                                .map(|s| s.to_string());
-
-                            let cookie_token = req
-                                .headers()
-                                .get(axum::http::header::COOKIE)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|cookies| {
-                                    cookies.split(';')
-                                        .map(|c| c.trim())
-                                        .find_map(|c| c.strip_prefix("screenpipe_auth="))
-                                        .map(|s| s.to_string())
-                                });
-
-                            let query_token = req
-                                .uri()
-                                .query()
-                                .and_then(|q| {
-                                    q.split('&')
-                                        .find_map(|pair| pair.strip_prefix("token="))
-                                        .map(|s| s.to_string())
-                                });
-
-                            let token = header_token.or(cookie_token).or(query_token);
+                            let token =
+                                crate::pipe_permissions_middleware::extract_api_token(&req);
                             let authorized = is_api_auth_token_authorized(
                                 auth_key.as_deref(),
                                 &pipe_permissions,
@@ -2047,7 +2024,14 @@ mod tests {
 
     #[test]
     fn pipe_stream_is_not_api_auth_exempt() {
-        assert!(!is_api_auth_exempt_path("/pipes/daily-summary/stream"));
+        for path in [
+            "/pipes/daily-summary/stream",
+            "/pipes/store-assistant",
+            "/pipes/store-assistant/run",
+            "/pipes/store_addon",
+        ] {
+            assert!(!is_api_auth_exempt_path(path));
+        }
     }
 
     #[test]

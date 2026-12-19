@@ -8,19 +8,17 @@ import { useEnterpriseBuildStatus } from "./use-is-enterprise-build";
 import { commands, type ManagedTeamSkill } from "@/lib/utils/tauri";
 import { isLocalControlPlaneBase, tauriFetchWithDeadline } from "@/lib/http/tauri-fetch";
 import { getStore, useSettings } from "./use-settings";
-import { isAutoStartEnforced } from "./managed-settings";
+import { isAdditiveExclusion, isAutoStartEnforced } from "./managed-settings";
 import { getVersion } from "@tauri-apps/api/app";
 import { localFetch } from "@/lib/api";
 import { screenpipeWebUrl } from "@/lib/web-url";
 import { platform as getPlatform } from "@tauri-apps/plugin-os";
 
-import { syncManagedPipes, gatherPipeStatuses, type ManagedPipe } from "./use-enterprise-pipes";
+import { gatherPipeStatuses, type ManagedPipe } from "./use-enterprise-pipes";
 import {
   DEFAULT_ENTERPRISE_AI_PRESET_POLICY,
   EnterpriseAiPresetPolicy,
   EnterpriseManagedAiPreset,
-  filterPresetsForEnterprisePolicy,
-  isEnterpriseManagedPreset,
   normalizeEnterpriseAiPresetPolicy,
 } from "@/lib/enterprise-ai-preset-policy";
 import {
@@ -74,9 +72,12 @@ const EMPTY_POLICY: EnterprisePolicy = {
 
 const ACCOUNT_LOGIN_REQUIRED_ERROR =
   "your organization requires signing in with your screenpipe account";
+const POLICY_CONNECTION_ERROR = "could not verify enterprise access - check your connection and try again";
 const NATIVE_RECORDING_AUTH_ERROR =
   "enterprise access was verified, but recording could not be enabled - check enrollment, seat availability, and your connection, then try again";
 const RECORDING_DISABLED_BY_ADMIN_CODE = "recording_disabled_by_admin";
+const POLICY_REFRESH_SUPERSEDED = "enterprise_policy_refresh_superseded";
+const MAX_NATIVE_AUTHORIZATION_ATTEMPTS = 3;
 
 // Sections always hidden in enterprise builds (regardless of policy).
 // "account" is deliberately NOT here: authentication is handled by onboarding
@@ -246,25 +247,6 @@ function withTimeout<T>(label: string, promise: Promise<T>, timeoutMs: number): 
   });
 }
 
-function toLocalAiPreset(
-  preset: EnterpriseManagedAiPreset,
-  defaultPreset: boolean
-): Record<string, unknown> {
-  const provider = preset.provider === "screenpipe-cloud" ? "screenpipe-cloud" : preset.provider;
-  return {
-    id: preset.id,
-    prompt: preset.prompt || "",
-    provider,
-    url: preset.url || "",
-    model: preset.model || "",
-    defaultPreset,
-    apiKey: preset.api_key || undefined,
-    maxContextChars: preset.max_context_chars || 512000,
-    maxTokens: preset.max_tokens || 4096,
-    enterpriseManaged: true,
-  };
-}
-
 function readPolicySettings() {
   return withTimeout(
     "enterprise read policy settings",
@@ -275,75 +257,6 @@ function readPolicySettings() {
     })(),
     LOCAL_POLICY_COMMAND_TIMEOUT_MS,
   );
-}
-
-async function savePolicySettings(
-  store: Awaited<ReturnType<typeof getStore>>,
-  settings: Record<string, unknown>,
-) {
-  await withTimeout(
-    "enterprise write policy settings",
-    store.set("settings", settings),
-    LOCAL_POLICY_COMMAND_TIMEOUT_MS,
-  );
-  await withTimeout(
-    "enterprise save policy settings",
-    store.save(),
-    LOCAL_POLICY_COMMAND_TIMEOUT_MS,
-  );
-}
-
-async function applyAiPresetPolicy(policy: EnterpriseAiPresetPolicy): Promise<void> {
-  const { store, settings } = await readPolicySettings();
-  const currentPresets = ((settings.aiPresets as any[]) || []).filter(
-    (preset) => !isEnterpriseManagedPreset(preset)
-  );
-  const suppressedPresets = ((settings.enterpriseSuppressedAiPresets as any[]) || []).filter(
-    (preset) => !isEnterpriseManagedPreset(preset)
-  );
-  const candidatePresets = [...currentPresets, ...suppressedPresets].filter(
-    (preset, index, all) =>
-      all.findIndex((other) => String(other.id).toLowerCase() === String(preset.id).toLowerCase()) === index
-  );
-
-  const managedPresets = policy.managed_presets.map((preset) =>
-    toLocalAiPreset(preset, policy.lock_default_preset && policy.default_preset_id === preset.id)
-  );
-  const managedIds = new Set(managedPresets.map((preset) => String(preset.id).toLowerCase()));
-
-  const allowedPresets = filterPresetsForEnterprisePolicy(candidatePresets as any, policy).filter(
-    (preset: any) => !managedIds.has(String(preset.id).toLowerCase())
-  );
-  const allowedIds = new Set(allowedPresets.map((preset: any) => String(preset.id).toLowerCase()));
-  const nextSuppressedPresets = candidatePresets.filter(
-    (preset) => !allowedIds.has(String(preset.id).toLowerCase())
-  );
-
-  let nextPresets = [...managedPresets, ...allowedPresets] as any[];
-  const hasDefault = nextPresets.some((preset) => preset.defaultPreset);
-  const forcedDefaultId = policy.lock_default_preset ? policy.default_preset_id : null;
-  const fallbackDefaultId =
-    policy.default_preset_id && nextPresets.some((preset) => preset.id === policy.default_preset_id)
-      ? policy.default_preset_id
-      : nextPresets[0]?.id;
-
-  if (forcedDefaultId && nextPresets.some((preset) => preset.id === forcedDefaultId)) {
-    nextPresets = nextPresets.map((preset) => ({
-      ...preset,
-      defaultPreset: preset.id === forcedDefaultId,
-    }));
-  } else if (!hasDefault && fallbackDefaultId) {
-    nextPresets = nextPresets.map((preset, index) => ({
-      ...preset,
-      defaultPreset: preset.id === fallbackDefaultId || (!fallbackDefaultId && index === 0),
-    }));
-  }
-
-  await savePolicySettings(store, {
-    ...settings,
-    aiPresets: nextPresets,
-    enterpriseSuppressedAiPresets: nextSuppressedPresets,
-  });
 }
 
 async function getEnterpriseInstallMetadata(): Promise<EnterpriseInstallMetadata> {
@@ -362,20 +275,6 @@ async function getEnterpriseInstallMetadata(): Promise<EnterpriseInstallMetadata
       detected_by: [],
     };
   }
-}
-
-async function applyAppUpdatePolicy(policy: EnterpriseAppUpdatePolicy): Promise<EnterpriseInstallMetadata> {
-  const { store, settings } = await readPolicySettings();
-  const metadata = await getEnterpriseInstallMetadata();
-  await savePolicySettings(store, {
-    ...settings,
-    enterpriseAppUpdatePolicy: policy,
-    enterpriseInstallMetadata: metadata,
-    autoUpdate: policy.allow_employee_override
-      ? settings.autoUpdate ?? policy.default_auto_update
-      : policy.default_auto_update,
-  });
-  return metadata;
 }
 
 function supportsEnterpriseAutoStartEnforcement(): boolean {
@@ -649,6 +548,9 @@ export function useEnterprisePolicyRuntime() {
   // instead of leaving the native request alive until its own deadline.
   const initialCheckAbortRef = useRef<AbortController | null>(null);
 
+  const [accountRetryAttempt, setAccountRetryAttempt] = useState(0);
+  const retryAccountFirst = useRef(false);
+
   const abandonInitialCheck = useCallback(() => {
     initialCheckGenerationRef.current += 1;
     initialCheckAbortRef.current?.abort();
@@ -658,29 +560,48 @@ export function useEnterprisePolicyRuntime() {
   const setNativeRecordingAuthorized = useCallback(async (
     authorized: boolean,
     credential?: EnterpriseCredential,
-  ): Promise<boolean> => {
-    if (!isEnterprise) return true;
+    shouldApply: () => boolean = () => true,
+  ): Promise<"ok" | "retryable" | "failed"> => {
+    if (!isEnterprise) return "ok";
+    const deadline = Date.now() + NATIVE_AUTHORIZATION_COMMAND_TIMEOUT_MS;
     try {
-      const result = await withTimeout(
-        `enterprise recording authorization ${authorized ? "grant" : "revoke"}`,
-        commands.setEnterpriseRecordingAuthorized(
-          authorized,
-          credential?.type ?? null,
-          credential?.value ?? null,
-        ),
-        NATIVE_AUTHORIZATION_COMMAND_TIMEOUT_MS,
-      );
-      if (result.status === "error") {
+      for (let attempt = 1; attempt <= MAX_NATIVE_AUTHORIZATION_ATTEMPTS; attempt += 1) {
+        const remaining = deadline - Date.now();
+        if (!shouldApply()) return "failed";
+        if (remaining <= 0) return "retryable";
+        const result = await withTimeout(
+          `enterprise recording authorization ${authorized ? "grant" : "revoke"}`,
+          commands.setEnterpriseRecordingAuthorized(
+            authorized,
+            credential?.type ?? null,
+            credential?.value ?? null,
+          ),
+          remaining,
+        );
+        if (result.status === "ok") return shouldApply() ? "ok" : "failed";
+        if (authorized && result.error === POLICY_REFRESH_SUPERSEDED &&
+            attempt < MAX_NATIVE_AUTHORIZATION_ATTEMPTS) {
+          // Stagger retries from multiple windows competing with the native watcher.
+          await new Promise(resolve => setTimeout(resolve, 100 + Math.random() * 150));
+          continue;
+        }
         throw new Error(result.error);
       }
-      return true;
     } catch (error) {
       console.warn(
         `[enterprise] failed to ${authorized ? "grant" : "revoke"} native recording authorization:`,
         error,
       );
-      return false;
+      const reason = error instanceof Error ? error.message : String(error);
+      if (reason === POLICY_REFRESH_SUPERSEDED ||
+          reason.startsWith("enterprise heartbeat is unavailable:") ||
+          reason.startsWith("enterprise policy is unavailable:") ||
+          reason.startsWith("enterprise recording authorization grant timed out after ") ||
+          reason === "managed policy save failed; recording grant deferred until retry") {
+        return "retryable";
+      }
     }
+    return "failed";
   }, [isEnterprise]);
 
   const fetchPolicy = useCallback(async (
@@ -749,7 +670,10 @@ export function useEnterprisePolicyRuntime() {
         }
       }
 
-      const headers: Record<string, string> = { "X-Device-Id": deviceId };
+      const headers: Record<string, string> = {
+        "X-Device-Id": deviceId,
+        "X-Screenpipe-Business-Input-Events": "metadata-v1",
+      };
       if (credential.type === "license_key") {
         headers["X-License-Key"] = credential.value;
       }
@@ -815,7 +739,7 @@ export function useEnterprisePolicyRuntime() {
       const allHidden = [
         ...ENTERPRISE_DEFAULT_HIDDEN,
         ...(data.hiddenSections || []),
-        ...lockedKeys,
+        ...lockedKeys.filter((key) => !isAdditiveExclusion(key)),
       ];
       const result: EnterprisePolicy = {
         hiddenSections: [...new Set(allHidden)],
@@ -839,180 +763,12 @@ export function useEnterprisePolicyRuntime() {
         return { ok: true, policy: result };
       }
 
-      // Apply enterprise AI preset policy to settings store.
-      if (result.aiPresetPolicy) {
-        try {
-          await applyAiPresetPolicy(result.aiPresetPolicy);
-          console.log(
-            `[enterprise] applied AI preset policy: cloud=${result.aiPresetPolicy.allow_screenpipe_cloud}, employee=${result.aiPresetPolicy.allow_employee_custom_presets}, managed=${result.aiPresetPolicy.managed_presets.length}`
-          );
-        } catch (e) {
-          console.warn("[enterprise] failed to apply AI preset policy; continuing credential verification:", e);
-        }
-      }
-
-      try {
-        const metadata = await applyAppUpdatePolicy(result.appUpdatePolicy);
-        console.log(
-          `[enterprise] applied app update policy: mode=${result.appUpdatePolicy.mode}, manager=${metadata.update_manager}, managed=${metadata.managed}`
-        );
-      } catch (e) {
-        console.warn("[enterprise] failed to apply app update policy; continuing credential verification:", e);
-      }
-
-      // Recording settings are applied by the native policy watcher and
-      // native credential verification, independently of webview lifetime.
-
-      // Fire-and-forget heartbeat
+      // The native authenticated policy fetch owns all device side effects,
+      // including AI presets, tasks, skills, visibility, streams, and team
+      // configuration. This webview only renders policy and reports its status.
       sendHeartbeat(credential, { deploymentLicenseKey }).then((heartbeat) => {
-        if (!heartbeat.ok) {
-          console.warn("[enterprise] heartbeat failed:", heartbeat.reason, heartbeat.error);
-        }
+        if (!heartbeat.ok) console.warn("[enterprise] heartbeat failed:", heartbeat.reason, heartbeat.error);
       });
-
-      // Sync managed pipes to local filesystem. Always runs (even with an
-      // empty list) so pipes removed from the policy get disabled on devices.
-      // Pruning is only allowed when the server actually returned the
-      // managedPipes field — an older backend that omits it must not
-      // mass-disable the fleet.
-      syncManagedPipes(result.managedPipes, {
-        pruneUnlisted: Array.isArray(data.managedPipes),
-      }).catch((e) =>
-        console.warn("[enterprise] failed to sync managed pipes:", e)
-      );
-
-      // Organization skills are a separate, explicit desired state. Omission
-      // means the control plane is older or could not read the registry, so we
-      // preserve the last valid local install. A returned empty array is the
-      // only signal that authorizes pruning screenpipe-owned managed folders.
-      if (Array.isArray(data.managedSkills)) {
-        commands
-          .syncManagedTeamSkills(result.managedSkills, true)
-          .then((response) => {
-            if (response.status === "error") {
-              console.warn(
-                "[enterprise] failed to sync managed skills:",
-                response.error,
-              );
-            }
-          })
-          .catch((e) =>
-            console.warn("[enterprise] failed to sync managed skills:", e),
-          );
-      }
-
-      // Push hidden sections to Rust so tray menu can use them
-      try {
-        await withTimeout(
-          "enterprise setEnterprisePolicy",
-          commands.setEnterprisePolicy(
-            result.hiddenSections,
-            isAutoStartEnforced(result.lockedSettings),
-          ),
-          LOCAL_POLICY_COMMAND_TIMEOUT_MS
-        );
-        // Reconcile the live app with the policy we just pushed: if it turns on
-        // hidden-UI mode, retract any windows already on screen and drop the
-        // dock icon now (set_enterprise_policy only updates state — it doesn't
-        // hide what's already visible). Also persists the decision so the next
-        // launch starts hidden before any window renders. No-op when not hidden.
-        await withTimeout(
-          "enterprise applyEnterpriseUiVisibility",
-          commands.applyEnterpriseUiVisibility(),
-          LOCAL_POLICY_COMMAND_TIMEOUT_MS
-        );
-      } catch (e) {
-        console.warn("[enterprise] failed to push policy to Rust:", e);
-      }
-
-      // Push per-stream sync toggles to Rust so the enterprise sync task
-      // gates each upload kind. Text/event streams and parsed app data default
-      // on, including when an older server omits the flag. Preserve opt-outs.
-      try {
-        const streams = (data.syncStreams ?? {}) as Record<string, unknown>;
-        const pickBool = (key: string): boolean =>
-          typeof streams[key] === "boolean" ? (streams[key] as boolean) : true;
-        // frame_images is a NEW data class (screen pixels leave the device on
-        // request) — a 3-way MODE ("off" | "cited" | "all"), the org's explicit
-        // dashboard choice. Legacy boolean policies map true → "cited".
-        // Anything unrecognized is "off" — fail-closed.
-        const rawMode = streams.frame_images as unknown;
-        const frameImages =
-          rawMode === "off" || rawMode === "cited" || rawMode === "all"
-            ? rawMode
-            : rawMode === true
-            ? "cited"
-            : "off";
-        const rawFeedback = streams.feedback;
-        const feedback =
-          rawFeedback === "ratings" || rawFeedback === "full"
-            ? rawFeedback
-            : "off";
-        await withTimeout(
-          "enterprise setSyncStreams",
-          commands.setSyncStreams(
-            pickBool("frames"),
-            pickBool("parsed"),
-            pickBool("audio"),
-            pickBool("ui_events"),
-            pickBool("memories"),
-            pickBool("snapshots"),
-            feedback,
-            frameImages,
-          ),
-          LOCAL_POLICY_COMMAND_TIMEOUT_MS
-        );
-        await withTimeout(
-          "enterprise setActivitySyncEnabled",
-          commands.setActivitySyncEnabled(streams.activities === true),
-          LOCAL_POLICY_COMMAND_TIMEOUT_MS
-        );
-      } catch (e) {
-        console.warn("[enterprise] failed to push sync streams to Rust:", e);
-      }
-
-      // Persist admin status into ~/.screenpipe/enterprise.json so the
-      // Enterprise app can decide whether to inject the screenpipe-team
-      // skill on its next native Pi boot. Only meaningful when we sent a
-      // cloud token in
-      // the request — without one, the server has no way to identify the
-      // user, so `data.isAdmin` is always false (don't accidentally wipe
-      // an existing admin marker just because the user was signed-out at
-      // policy-fetch time).
-      if (cloudToken) {
-        try {
-          const adminFlag = Boolean(data.isAdmin);
-          // A gateway org's data-API base. Re-asserted on every poll, so a
-          // changed gateway URL lands within one interval. `null` when the
-          // server omits it (hosted org, or a backend that predates the
-          // field) — leave whatever is already on disk alone.
-          //
-          // Admins only: every consumer of this key also needs the admin
-          // `sk_ent_` token, so a non-admin has no use for the URL and no
-          // reason to have the org's internal hostname on disk. The server
-          // is the authoritative gate — this is the second lock.
-          const gatewayUrl =
-            adminFlag &&
-            typeof data.gatewayUrl === "string" &&
-            data.gatewayUrl.trim()
-              ? data.gatewayUrl.trim()
-              : null;
-          console.log(
-            `[enterprise] persisting team config: is_admin=${adminFlag} (raw response.isAdmin=${data.isAdmin}), gateway_url=${gatewayUrl ?? "(unchanged)"}`
-          );
-          await withTimeout(
-            "enterprise saveEnterpriseTeamConfig",
-            commands.saveEnterpriseTeamConfig(adminFlag, true, null, gatewayUrl),
-            LOCAL_POLICY_COMMAND_TIMEOUT_MS
-          );
-        } catch (e) {
-          console.warn("[enterprise] failed to persist team config:", e);
-        }
-      } else {
-        console.warn(
-          "[enterprise] no cloud token available — skipping team-config persist (sign in to screenpipe cloud to enable team queries)"
-        );
-      }
       return { ok: true, policy: result };
     } catch (e) {
       console.error("[enterprise] policy fetch error:", e);
@@ -1168,10 +924,14 @@ export function useEnterprisePolicyRuntime() {
         startPolling(credential);
         return { authenticated: true, retryable: false };
       }
-      if (!await setNativeRecordingAuthorized(true, credential)) {
+      const authorized = await setNativeRecordingAuthorized(true, credential, options.shouldApply);
+      if (options.shouldApply && !options.shouldApply()) {
+        return { authenticated: false, retryable: false };
+      }
+      if (authorized !== "ok") {
         setAuthenticationState(credential.type);
         setAuthenticationError(NATIVE_RECORDING_AUTH_ERROR);
-        return { authenticated: false, retryable: false };
+        return { authenticated: false, retryable: authorized === "retryable" };
       }
       setAuthenticationError(null);
       setAuthenticationState("authenticated");
@@ -1208,7 +968,7 @@ export function useEnterprisePolicyRuntime() {
     // trying again.
     await setNativeRecordingAuthorized(false);
     setAuthenticationState(credential.type);
-    setAuthenticationError("could not verify enterprise access - check your connection and try again");
+    setAuthenticationError(POLICY_CONNECTION_ERROR);
     return { authenticated: false, retryable: true };
   }, [fetchPolicy, setNativeRecordingAuthorized, startPolling]);
   authenticateCredentialRef.current = authenticateCredential;
@@ -1306,7 +1066,7 @@ export function useEnterprisePolicyRuntime() {
     // Grant native recording before publishing the authenticated React state.
     // AppEntitlementGate reacts to that state by calling spawnScreenpipe; the
     // native guard must already be open when that restart reaches Rust.
-    if (!await setNativeRecordingAuthorized(true, credential)) {
+    if (await setNativeRecordingAuthorized(true, credential) !== "ok") {
       return { ok: false, error: NATIVE_RECORDING_AUTH_ERROR };
     }
 
@@ -1393,16 +1153,25 @@ export function useEnterprisePolicyRuntime() {
         // walk straight into the account attempt below.
         if (!initialCheckActive()) return false;
         if (outcome.authenticated || !outcome.retryable) return outcome.authenticated;
-        if (attempt >= INITIAL_CHECK_RETRY_DELAYS_MS.length) return false;
+        const fastRetry = INITIAL_CHECK_RETRY_DELAYS_MS[attempt];
+        // Give a saved account its turn after the key's fast retries. For the
+        // last viable credential, keep checking at the normal policy cadence.
+        if (fastRetry === undefined && credential.type === "license_key" && accountToken) return false;
+        const delay = fastRetry ?? POLL_INTERVAL_MS;
         console.warn(
-          `[enterprise] initial entitlement check failed on connectivity — retrying in ${INITIAL_CHECK_RETRY_DELAYS_MS[attempt]}ms`
+          `[enterprise] initial entitlement check failed on connectivity — retrying in ${delay}ms`
         );
-        await waitBeforeRetry(INITIAL_CHECK_RETRY_DELAYS_MS[attempt]);
+        await waitBeforeRetry(delay);
         if (!initialCheckActive()) return false;
       }
     };
 
     (async () => {
+      if (retryAccountFirst.current && accountToken) {
+        retryAccountFirst.current = false;
+        await runInitialCheck({ type: "account", value: accountToken });
+        return;
+      }
       // Read license key from enterprise.json (MDM or ~/.screenpipe/)
       let key: string | null = null;
       if (!shouldSkipSavedLicenseForE2e()) {
@@ -1457,11 +1226,21 @@ export function useEnterprisePolicyRuntime() {
   }, [
     isEnterprise,
     accountToken,
+    accountRetryAttempt,
     abandonInitialCheck,
     authenticateCredential,
     setNativeRecordingAuthorized,
     stopPolling,
   ]);
+
+  const retryRecordingAuthorization = useCallback(async () => {
+    if (!accountToken || accountTokenRef.current !== accountToken) return;
+    abandonInitialCheck();
+    retryAccountFirst.current = true;
+    setAuthenticationState("checking");
+    setAuthenticationError(null);
+    setAccountRetryAttempt(attempt => attempt + 1);
+  }, [accountToken, abandonInitialCheck]);
 
   // Consumer builds: stable no-op functions (no network calls, no re-renders)
   const noop = useCallback(() => false, []);
@@ -1475,7 +1254,7 @@ export function useEnterprisePolicyRuntime() {
     (settingKey: string) =>
       settingKey === "autoStartEnabled"
         ? isAutoStartEnforced(policy.lockedSettings)
-        : settingKey in policy.lockedSettings,
+        : !isAdditiveExclusion(settingKey) && settingKey in policy.lockedSettings,
     [policy.lockedSettings]
   );
   const getManagedValue = useCallback(
@@ -1489,6 +1268,8 @@ export function useEnterprisePolicyRuntime() {
     [policy.lockedSettings]
   );
 
+  const canRetryAccount = isEnterprise && Boolean(accountToken) && authenticationState === "account" &&
+    (authenticationError === NATIVE_RECORDING_AUTH_ERROR || authenticationError === POLICY_CONNECTION_ERROR);
   return {
     policy: isEnterprise ? policy : EMPTY_POLICY,
     isEnterprise,
@@ -1500,6 +1281,7 @@ export function useEnterprisePolicyRuntime() {
     isSectionHidden: isEnterprise ? checkHidden : noop,
     isSettingLocked: isEnterprise ? checkLocked : noop,
     getManagedValue: isEnterprise ? getManagedValue : noopGet,
+    retryRecordingAuthorization: canRetryAccount ? retryRecordingAuthorization : null,
     selectAuthenticationMethod,
     submitLicenseKey,
   };

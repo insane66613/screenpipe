@@ -56,8 +56,8 @@ use crate::{RedactError, RedactedSpan, RedactionOutput, Redactor, SpanLabel};
 // Keep the `_onnx` suffix: `Pipeline::name` matches on the "onnx"
 // substring to report `pipeline+onnx` (the previous name,
 // `v45_phase5_pruned`, silently broke that match).
-const ONNX_REDACTOR_NAME: &str = "v50_distilled6l_onnx";
-pub(crate) const ONNX_REDACTOR_VERSION: u32 = 7;
+const ONNX_REDACTOR_NAME: &str = "v61_multilingual_sensitive_int8_onnx";
+pub(crate) const ONNX_REDACTOR_VERSION: u32 = 10;
 
 /// Configuration for an ONNX text redactor.
 #[derive(Debug, Clone)]
@@ -84,11 +84,15 @@ impl Default for OnnxConfig {
 }
 
 impl OnnxConfig {
-    /// `~/.screenpipe/models/v50_distilled6l/` by convention.
+    /// `~/.screenpipe/models/v61_multilingual_sensitive_int8/` by convention.
     pub fn default_model_dir() -> PathBuf {
         dirs::home_dir()
-            .map(|h| h.join(".screenpipe").join("models").join("v50_distilled6l"))
-            .unwrap_or_else(|| PathBuf::from(".screenpipe/models/v50_distilled6l"))
+            .map(|h| {
+                h.join(".screenpipe")
+                    .join("models")
+                    .join("v61_multilingual_sensitive_int8")
+            })
+            .unwrap_or_else(|| PathBuf::from(".screenpipe/models/v61_multilingual_sensitive_int8"))
     }
 
     fn resolve_model_file(&self) -> PathBuf {
@@ -106,49 +110,40 @@ impl OnnxConfig {
         self.model_dir.join("tokenizer.json")
     }
 
-    /// HuggingFace repo where the canonical v50 ONNX artifacts live.
-    /// Pinned to `main` so a model bump goes through a deliberate
-    /// code change (URL + expected SHA-256 + [`ONNX_REDACTOR_VERSION`]
-    /// all bumped together — same discipline as `RfdetrConfig`).
+    /// Immutable commit-pinned repository URL where the canonical v61 ONNX
+    /// artifacts live (matching `RfdetrConfig`'s `models-static` hosting).
     pub const HF_REPO_BASE: &'static str =
-        "https://huggingface.co/screenpipe/pii-redactor/resolve/main/v50_distilled6l";
+        "https://raw.githubusercontent.com/screenpipe/privacy-filter/fa60392b187158e3e81226085d3967001e66b1a9/v61_multilingual_sensitive_int8";
 
-    /// Files to download from the HF repo on first run. Each is
-    /// (filename, expected sha256). Recompute via
-    ///   shasum -a 256 model_quantized.onnx tokenizer.json config.json remap.json
-    /// when bumping the model (and bump [`ONNX_REDACTOR_VERSION`]).
+    /// Files to download on first run: `(filename, expected_sha256)`.
     ///
-    /// v50_distilled6l = v49's full recipe with a corrected negative tail:
-    /// the 15.4k negative/real-capture rows are GOLD-EMPTY (pure CE, no KD
-    /// pull) instead of pseudo-labeled by v45_phase5 — whose own false
-    /// positives had poisoned them. Same xlm-roberta-large teacher on the
-    /// 128.6k gold corpus, vocab-pruned + mixed-quantized (116 MB).
-    /// vs v49 on real captured strings (out-of-distribution): firing 6.6%
-    /// vs 7.4%, brand/git-diff/typo/localhost FP families fixed. Bench:
-    /// 300k-EN 89.3 (oversmash 8.3), FR 85.2, DE 78.2, in-bench 75.0 /
-    /// oversmash 9.3, secret probe 35/0 (perfect). `remap.json` maps
-    /// full-vocab token ids -> the sliced embedding rows, applied in
-    /// [`runtime::OnnxRedactor::run_window`].
+    /// `v61_multilingual_sensitive_int8`: 6-layer H=384 XLM-R 27-tag BIO
+    /// student (42.88 MiB QInt8 / 35.64 MB gzip, 0 heuristics, 256-tok
+    /// repetitive-prefix invariant): 1,001-case bench strict zero-leak 82.6%
+    /// (645/781, +4 vs v53), oversmash 8.2% (18/220), Macro F1 0.776 (+0.8 pp
+    /// vs v53), real local desktop eval (`realtext-local-v1`) consensus
+    /// zero-leak 72.7% (40/55, +1.8 pp vs v53) at 4.3% clean-UI oversmash
+    /// (6/139, 0/20 OCR), secret_bare 20/20 (0 FP), sensitive_negative 0/15 FP.
     pub const FILES: &'static [(&'static str, &'static str)] = &[
-        // Mixed int4/int8, vocab-pruned 6-layer model. ~116 MB.
+        // QInt8 vocab-pruned 6-layer H=384 model (~42.9 MiB).
         (
             "model_quantized.onnx",
-            "e67efa3a511108b6864db3cb19be37853524e6ed4f0f26cc041ecb822ba12e6e",
+            "74db5b9a25811616428866a297664758a90db1606d3f6bee0ca570e641ce5597",
         ),
-        // SentencePiece tokenizer (HF fast format), unchanged arch/vocab. ~17 MB.
+        // SentencePiece tokenizer (HF fast format). ~17 MB.
         (
             "tokenizer.json",
             "14c7e8bf7d9b58ca061fcda93bc8d0eedd1a51ffc3af01a1ba1ef54e2154887e",
         ),
-        // id2label + model config (6 hidden layers). ~2 KB.
+        // 27-tag BIO id2label + model config (6 layers, H=384). ~2 KB.
         (
             "config.json",
-            "ab11d9f79693e29c0d9f11de185e48d80462e95799030c37bfa08c14379a9244",
+            "dd71e14a04f1e0f84c76fa5f77e1d4db026b1b7b15192b41b255ca806cefe40f",
         ),
-        // full-vocab-id -> pruned-row remap (+ unk_new). ~1.8 MB.
+        // full-vocab-id -> 88k pruned-row remap (+ unk_new). ~1.4 MB.
         (
             "remap.json",
-            "334df93eb6843ecc7ea0939ab6450df4df203e21d5227bbcb9f7c2af19f98827",
+            "34ad6fb9d7785e6290657050d72629a4dcd996beea169202c9afae2ec532709e",
         ),
     ];
 
@@ -287,7 +282,7 @@ fn render_redacted(text: &str, spans: &[RedactedSpan]) -> String {
 
 // =========================================================================
 // Stub fallback when ONNX features are off — pipeline gets Unavailable
-// and falls through to the next adapter (regex / tinfoil).
+// and falls through to the next adapter (regex / nitro).
 // =========================================================================
 
 #[cfg(not(feature = "onnx-cpu"))]
@@ -696,7 +691,13 @@ mod runtime {
 
             let (win, stride) = window_shape(max_len);
 
-            let mut spans = Vec::new();
+            struct WindowSlice {
+                ids: Vec<u32>,
+                mask: Vec<u32>,
+                offsets: Vec<(usize, usize)>,
+            }
+
+            let mut prepared: Vec<WindowSlice> = Vec::new();
             let mut start = 0usize;
             loop {
                 let end = (start + win).min(content_len);
@@ -710,15 +711,29 @@ mod runtime {
                 win_ids.push(eos);
                 win_off.push((0, 0));
                 let win_mask = vec![1u32; wlen];
-
-                let label_ids = self.run_window(&win_ids, &win_mask)?;
-                let mut ws = bio_decode(text, &label_ids, &win_off, &self.id2label);
-                spans.append(&mut ws);
+                prepared.push(WindowSlice {
+                    ids: win_ids,
+                    mask: win_mask,
+                    offsets: win_off,
+                });
 
                 if end >= content_len {
                     break;
                 }
                 start += stride;
+            }
+
+            let mut spans = Vec::new();
+            for chunk in prepared.chunks(ONNX_INFERENCE_BATCH_SIZE) {
+                let refs: Vec<(&[u32], &[u32])> = chunk
+                    .iter()
+                    .map(|w| (w.ids.as_slice(), w.mask.as_slice()))
+                    .collect();
+                let label_batches = self.run_windows(&refs)?;
+                for (w, label_ids) in chunk.iter().zip(label_batches) {
+                    let mut ws = bio_decode(text, &label_ids, &w.offsets, &self.id2label);
+                    spans.append(&mut ws);
+                }
             }
             Ok(spans)
         }

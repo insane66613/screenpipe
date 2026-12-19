@@ -17,6 +17,7 @@ import {
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import posthog from "posthog-js";
 import { cacheAnalyticsId, cacheAnalyticsEnabled } from "@/lib/analytics-id";
+import { syncPostHogIdentity } from "@/lib/posthog-identity";
 import { captureSettingsChange } from "@/lib/analytics/settings-change";
 import { resolveTelemetryDisabledByEnv, shouldIdentifyInPostHog } from "@/lib/telemetry-env";
 import { User } from "../utils/tauri";
@@ -36,6 +37,7 @@ import type {
 import { type FontSize, applyFontSize } from "@/lib/utils/font-size";
 import {
 	applyManagedOverrides,
+	isAdditiveExclusion,
 	type ManagedSettingValue,
 } from "./managed-settings";
 import {
@@ -43,13 +45,6 @@ import {
 	isResolvedConsumerBuild,
 	resolveEnterpriseBuild,
 } from "./use-is-enterprise-build";
-import {
-	clearLegacyUserGoalCategory,
-	DEFAULT_USER_GOAL_CATEGORY,
-	normalizeUserGoalCategory,
-	readLegacyUserGoalCategory,
-	type UserGoalCategory,
-} from "@/lib/live-views/onboarding-activation";
 import {
 	cloneLocalDesktopRemotePolicy,
 	LOCAL_DESKTOP_REMOTE_POLICY,
@@ -272,18 +267,11 @@ export interface ChatConversation {
 	 *  Absent on files written before CAS landed — treated as 0, which makes
 	 *  legacy writers merge rather than clobber. */
 	rev?: number;
-	/** Last URL the agent navigated the embedded browser sidebar to.
-	 *  Drives the right-side `<BrowserSidebar />` panel: when the user
-	 *  re-opens this conversation the panel restores to this URL.
-	 *  Cleared (set to undefined) when the user closes the sidebar. */
+	/** Legacy browser panel state retained for saved-conversation compatibility. */
 	browserState?: {
 		url: string;
 		updatedAt: number;
-		/** User-chosen panel width in CSS pixels. Defaults to 480 if unset.
-		 *  Persisted so re-opening the chat restores the same layout. */
 		width?: number;
-		/** User has hidden the panel (still has a saved URL — a small
-		 *  "re-open" button is shown in the chat header). */
 		collapsed?: boolean;
 	};
 	/** Title source priority: user > ai > fallback. Used to prevent
@@ -312,7 +300,6 @@ export type Settings = SettingsStore & {
 	/** One-time local workflow processing choice when opening the cloud view. */
 	cloudWorkflowProcessingPromptSeen?: boolean;
 	workflowSharingPromptSeen?: Record<string, string>;
-	workflowSharing?: { accountId: string; epoch: string; enabledAt: number; priorBackend: "local" | "tinfoil" } | null;
 	/** Enable account data sync for this device. Default false. */
 	dataSyncEnabled?: boolean;
 	/** Friendly name used to partition this device's synced data. */
@@ -332,7 +319,6 @@ export type Settings = SettingsStore & {
 	/** Native account allowance backoff; null clears it for an explicit retry. */
 	activitiesQuotaPause?: { context: string; code: string; retry_at: string | null } | null;
 	/** Goal used to prioritize the Home cards. Persisted in store.bin. */
-	userGoalCategory?: UserGoalCategory;
 	/** Where the user says they found screenpipe, answered once during setup.
 	 *  A fixed enum from the onboarding step — never free text. */
 	acquisitionSource?: string;
@@ -502,6 +488,9 @@ export type Settings = SettingsStore & {
 		/** Pipe names that still notify while snoozed / in quiet hours (Slack-VIP
 		 *  pattern). A hard master-off still silences them. */
 		allowDuringPause?: string[];
+		recordingPauseReminders?: boolean;
+		recordingPauseMinutes?: 30 | 60 | 120 | 240;
+		recordingPauseDelivery?: "automatic" | "floating" | "system" | "tray";
 		captureStalls: boolean;
 		appUpdates: boolean;
 		pipeNotifications: boolean;
@@ -516,6 +505,7 @@ export type Settings = SettingsStore & {
 		meetingReminders?: boolean;
 		/** Seconds before start, clamped to 1–1800 by the scheduler. Default 30. */
 		meetingReminderLeadSeconds?: number;
+		meetingJoinMode?: import("@/lib/notifications/meeting-join").MeetingJoinMode;
 		/** OS notification when a meeting starts but no audio frames arrive within 60s. Default true. */
 		audioCaptureStalled?: boolean;
 		/** In-app /notify when audio is captured but no live transcript arrives within 60s. Default true. */
@@ -567,11 +557,6 @@ export type Settings = SettingsStore & {
 	 */
 	listenOnLan?: boolean;
 	encryptStore?: boolean;
-	/** Global blanket permission: allow screenpipe to copy browser cookies
-	 *  into the owned browser so the agent can browse sites the user is
-	 *  logged into. Revocable from the owned-browser cookie menu.
-	 *  Undefined = not decided yet, false = disabled, true = enabled. */
-	browserCookieAccessGranted?: boolean;
 	/** Windows-only: when true, closing the Home window hides it to the system
 	 * tray (and removes it from the taskbar) instead of minimizing. The Rust
 	 * close handler in src-tauri/src/main.rs reads this directly. Default off. */
@@ -737,7 +722,6 @@ let DEFAULT_SETTINGS: Settings = {
 			activitiesEnabled: false,
 			activitiesIntervalMinutes: 15,
 			aiPresets: makeDefaultPresets(false) as any,
-			userGoalCategory: DEFAULT_USER_GOAL_CATEGORY,
 			// Native startup persists the device identity before opening a webview.
 			deviceId: "",
 			deepgramApiKey: "",
@@ -810,6 +794,7 @@ let DEFAULT_SETTINGS: Settings = {
 				subscription_plan: null,
 				entitlement: null,
 				enterprise_account: null,
+				recording_block_reason: null,
 			},
 			showScreenpipeShortcut: "Control+Super+S",
 			startRecordingShortcut: "Super+Alt+U",
@@ -923,7 +908,9 @@ export function normalizeSettingsArrays(settings: Settings): boolean {
 	};
 	let changed = false;
 	const presets = settings.aiPresets;
-	if (!Array.isArray(presets) || presets.length === 0) {
+	const managedAiPolicy = settings.enterpriseAiPresetPolicy;
+	const nativeManagedAi = managedAiPolicy && typeof managedAiPolicy === "object" && !Array.isArray(managedAiPolicy) && managedAiPolicy.version === 2;
+	if (!Array.isArray(presets) || (presets.length === 0 && !nativeManagedAi)) {
 		settings.aiPresets = [defaults.aiPresets[0]] as any;
 		changed = true;
 	}
@@ -1149,16 +1136,6 @@ function createSettingsStore() {
 		}
 
 		// Migration: Ensure existing users have deviceId for free tier tracking
-		const existingUserGoal = normalizeUserGoalCategory(
-			settings.userGoalCategory,
-		);
-		const shouldMigrateUserGoal = existingUserGoal === null;
-		if (shouldMigrateUserGoal) {
-			settings.userGoalCategory = readLegacyUserGoalCategory();
-			needsUpdate = true;
-		} else {
-			settings.userGoalCategory = existingUserGoal;
-		}
 		if (!settings.deviceId) {
 			settings.deviceId = crypto.randomUUID();
 			needsUpdate = true;
@@ -1452,7 +1429,7 @@ function createSettingsStore() {
 			const managedValues = await activeManagedValues(settings);
 			if (managedValues) {
 				const managedChanged = Object.entries(managedValues).some(
-					([key, value]) => JSON.stringify(settings[key]) !== JSON.stringify(value)
+					([key, value]) => !isAdditiveExclusion(key) && JSON.stringify(settings[key]) !== JSON.stringify(value)
 				);
 				if (managedChanged) {
 					Object.assign(settings, applyManagedOverrides(settings, managedValues));
@@ -1471,11 +1448,6 @@ function createSettingsStore() {
 			await saveAndEncrypt(store);
 		}
 
-		// Remove browser-only values only after the durable app setting exists.
-		// This makes the migration one-shot without risking data loss on a failed
-		// settings write.
-		if (shouldMigrateUserGoal && persistMigrations) clearLegacyUserGoalCategory();
-
 		return settings;
 	};
 
@@ -1489,9 +1461,6 @@ function createSettingsStore() {
 			const current = await get(false);
 			const managedValues = await activeManagedValues(current);
 			if (!isCurrent()) return;
-			if (current.workflowSharing && value.workflowSharing !== null && value.piiBackend !== undefined && value.piiBackend !== "tinfoil") {
-				throw new Error("Turn off Workflows sharing before changing cloud redaction.");
-			}
 			let newSettings = { ...current, ...value } as Settings;
 			if ("user" in value) {
 				// On logout / Pro→non-Pro transition, clear the V2 marker so a future
@@ -1602,7 +1571,11 @@ interface SettingsContextType {
 	resetSettings: () => Promise<void>;
 	resetSetting: <K extends keyof Settings>(key: K) => Promise<void>;
 	reloadStore: () => Promise<void>;
-	loadUser: (token: string, verify?: boolean) => Promise<void>;
+	loadUser: (
+		token: string,
+		verify?: boolean,
+		options?: { claimDevice?: boolean },
+	) => Promise<void>;
 	getDataDir: () => Promise<string>;
 	isSettingsLoaded: boolean;
 	loadingError: string | null;
@@ -1643,14 +1616,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				// fallback so every window talks to the server that actually started.
 				await refreshApiConfig();
 
-				// Hydrate Rust's owned-browser runtime cache from persisted settings.
-				// This prevents the cookie-access prompt from reappearing after restart.
-				await commands
-					.setBrowserCookieAccessState(
-						loadedSettings.browserCookieAccessGranted === true,
-						loadedSettings.browserCookieAccessGranted === false,
-					)
-					.catch(() => {});
 			} catch (error) {
 				console.error("Failed to load settings:", error);
 				setLoadingError(error instanceof Error ? error.message : "Unknown error");
@@ -1831,12 +1796,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
 		const identifyNow = () => {
 			const clerkId = settings.user?.clerk_id || undefined;
-			const distinctId = clerkId || settings.analyticsId;
-
-			if (clerkId) {
-				try { posthog.alias(clerkId); } catch {}
-			}
-
 			const baseProps = {
 				email: settings.user?.email,
 				name: settings.user?.name,
@@ -1854,11 +1813,19 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 			getVersion()
 				.then((appVersion) => {
 					if (cancelled) return;
-					posthog.identify(distinctId, { ...baseProps, app_version: appVersion });
+					syncPostHogIdentity(posthog, {
+						analyticsId: settings.analyticsId,
+						clerkId,
+						properties: { ...baseProps, app_version: appVersion },
+					});
 				})
 				.catch(() => {
 					if (cancelled) return;
-					posthog.identify(distinctId, baseProps);
+					syncPostHogIdentity(posthog, {
+						analyticsId: settings.analyticsId,
+						clerkId,
+						properties: baseProps,
+					});
 				});
 		};
 
@@ -1938,10 +1905,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
 	const updateSettings = async (updates: Partial<Settings>, isCurrent = () => true) => {
 		if (!isCurrent()) return;
-		if (settingsRef.current.workflowSharing && updates.workflowSharing !== null &&
-			updates.piiBackend !== undefined && updates.piiBackend !== "tinfoil") {
-			throw new Error("Turn off Workflows sharing before changing cloud redaction.");
-		}
 		assertValidAiPresetUpdate(updates);
 		const updateGeneration = ++settingsUpdateGenerationRef.current;
 		const settingsBeforeUpdate = settingsRef.current;
@@ -2040,7 +2003,11 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 		return `${homeDirPath}/.screenpipe`;
 	};
 
-	const loadUser = async (token: string, verify = false) => {
+	const loadUser = async (
+		token: string,
+		verify = false,
+		options?: { claimDevice?: boolean },
+	) => {
 		// Every background verifier funnels through loadUser. E2E account fixtures
 		// already contain their scenario's exact server response, and their tokens
 		// must never be sent to the production account API. Check this webview's
@@ -2079,6 +2046,12 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 			}
 		};
 		try {
+			const requestStartedAt = Date.now();
+			let effectiveDeviceId = settingsRef.current.deviceId?.trim() || "";
+			if (!effectiveDeviceId && typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+				effectiveDeviceId = crypto.randomUUID();
+				settingsRef.current.deviceId = effectiveDeviceId;
+			}
 			const response = await fetch(
 				screenpipeWebUrl("/api/user", "https://screenpipe.com"),
 				{
@@ -2088,8 +2061,15 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 					},
 					// verify=true asks the server to consult Stripe directly (used by the
 					// entitlement gate right after purchase); normal polls omit it to keep
-					// the hot path off Stripe.
-					body: JSON.stringify({ token, ...(verify ? { verify: true } : {}) }),
+					// the hot path off Stripe. device_id enables per-plan active device
+					// tracking and eviction enforcement on the server.
+					body: JSON.stringify({
+						token,
+						prefer_workspace: true,
+						...(verify ? { verify: true } : {}),
+						...(effectiveDeviceId ? { device_id: effectiveDeviceId } : {}),
+						...(options?.claimDevice ? { claim_device: true } : {}),
+					}),
 				},
 			);
 
@@ -2130,7 +2110,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				throw new Error("account session was rejected by the server");
 			}
 
-			const userData = normalizeAppUser(data.user, token) as User;
+			const userData = normalizeAppUser(data.user, token, requestStartedAt) as User;
 			const localPlanPolicy = getLocalPlanPolicy(userData as any);
 			if (localPlanPolicy === "unknown") {
 				// Preserve the authenticated identity so the user can retry, but
@@ -2148,16 +2128,14 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				);
 			}
 
-			// if user was not logged in, send posthog event and bridge identity
+			// if user was not logged in, send posthog event (syncPostHogIdentity in
+			// the settings effect bridges analyticsId -> clerk_id without aliasing
+			// onto raw email, which previously conflicted with Clerk web identity)
 			if (!settings.user?.id) {
 				posthog.capture("app_login", {
 					email: userData.email,
 				});
-				// Bridge app identity → website identity via email alias
-				// This merges the anonymous app profile with any website profile
-				// that used the same email during checkout
 				if (userData.email) {
-					posthog.alias(userData.email);
 					posthog.people?.set({
 						email: userData.email,
 						app_user_id: userData.id,
