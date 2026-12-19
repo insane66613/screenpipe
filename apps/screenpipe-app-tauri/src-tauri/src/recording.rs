@@ -207,7 +207,9 @@ pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStor
 /// Personal accounts may record on a verified free plan. Managed accounts and
 /// deployments require native organization policy and seat authorization.
 pub(crate) fn recording_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
-    if !crate::app_mode::for_settings(store) && basic_domain_blocks_capture(&store.user) {
+    if !crate::app_mode::for_settings(store)
+        && basic_domain_blocks_capture(&store.user, cfg!(debug_assertions))
+    {
         return false;
     }
     let trial_activation_paywall = !crate::should_skip_onboarding()
@@ -246,7 +248,13 @@ pub(crate) fn recording_access_allowed(app: &tauri::AppHandle, store: &SettingsS
     )
 }
 
-fn basic_domain_blocks_capture(user: &crate::store::User) -> bool {
+fn basic_domain_blocks_capture(user: &crate::store::User, dev_bypass: bool) -> bool {
+    // Debug builds bypass the Free/Personal work-domain recording cap, matching
+    // the dev billing bypass on the frontend gates and the history/workflow
+    // bypasses. Release builds never bypass.
+    if dev_bypass {
+        return false;
+    }
     matches!(
         user.subscription_plan.as_deref(),
         Some("standard") | Some("none") | None
@@ -2525,17 +2533,19 @@ mod capture_intent_tests {
             subscription_plan: Some("standard".into()),
             ..Default::default()
         };
-        assert!(!super::basic_domain_blocks_capture(&user));
+        assert!(!super::basic_domain_blocks_capture(&user, false));
         user.recording_block_reason = Some("basic_domain_limit".into());
         let saved = serde_json::to_value(&user).unwrap();
         let mut restored = serde_json::from_value::<crate::store::User>(saved).unwrap();
-        assert!(super::basic_domain_blocks_capture(&restored));
+        assert!(super::basic_domain_blocks_capture(&restored, false));
+        // debug builds never block on the work-domain cap
+        assert!(!super::basic_domain_blocks_capture(&restored, true));
         restored.subscription_plan = Some("none".into());
-        assert!(super::basic_domain_blocks_capture(&restored));
+        assert!(super::basic_domain_blocks_capture(&restored, false));
         restored.subscription_plan = None;
-        assert!(super::basic_domain_blocks_capture(&restored));
+        assert!(super::basic_domain_blocks_capture(&restored, false));
         restored.subscription_plan = Some("pro".into());
-        assert!(!super::basic_domain_blocks_capture(&restored));
+        assert!(!super::basic_domain_blocks_capture(&restored, false));
     }
     use super::capture_intended_now;
     use std::sync::atomic::{AtomicBool, Ordering};
