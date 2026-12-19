@@ -4,7 +4,6 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { isLocalWorkflowTask } from "@/lib/workflows/task-names";
 import { localFetch } from "@/lib/api";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { useGT } from "gt-react";
@@ -55,7 +54,9 @@ export function usePipes() {
       const res = await localFetch("/pipes");
       if (!res.ok) throw new Error(`scheduled tasks API returned ${res.status}`);
       const json = await res.json();
-      const allPipes = ((json.data || []) as PipeStatus[]).filter(pipe => !isLocalWorkflowTask(pipe.config.name));
+      // Local dev build: do not filter out workflow tasks — keep all pipes
+      // visible in the scheduled-tasks list (see pipe-visibility.ts).
+      const allPipes = (json.data || []) as PipeStatus[];
       setPipes(allPipes);
 
       const toTemplatePipe = (p: PipeStatus): TemplatePipe => ({

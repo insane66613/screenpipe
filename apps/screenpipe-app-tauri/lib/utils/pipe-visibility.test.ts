@@ -9,8 +9,10 @@ import {
 } from "./pipe-visibility";
 
 describe("pipe visibility", () => {
-  it.each(["workflow-discover", "workflow-discovery"])("keeps %s in Workflows", name => {
-    expect(shouldShowInMyPipes({ config: { name, schedule: "every 1h" }, is_bundled_builtin: false })).toBe(false);
+  it.each(["workflow-discover", "workflow-discovery"])("keeps %s listed in My tasks (dev build shows workflow automations)", name => {
+    // Local dev build: workflow tasks are NOT hidden from "My tasks" —
+    // upstream hid them, which made existing workflow automations invisible.
+    expect(shouldShowInMyPipes({ config: { name, schedule: "every 1h" }, is_bundled_builtin: false })).toBe(true);
     expect(shouldShowInMyPipes({ config: { name: name + "-custom", schedule: "every 1h" } })).toBe(true);
   });
 
