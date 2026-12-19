@@ -1924,7 +1924,7 @@ impl PiExecutor {
         continue_session: bool,
         pipe_system_prompt: Option<&str>,
     ) -> Result<AgentOutput> {
-        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path)).await?;
         super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
         let PiPromptInput {
             user_prompt,
@@ -2082,7 +2082,7 @@ impl PiExecutor {
         mcp_server_allowlist: Option<&[String]>,
         session_owner: Option<&str>,
     ) -> Result<AgentOutput> {
-        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path)).await?;
         super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
         let PiPromptInput {
             user_prompt,
@@ -3777,17 +3777,31 @@ pub fn try_lock_managed_pi_package(
     }
 }
 
-fn try_read_managed_pi_package(entrypoint: &Path) -> Result<Option<std::fs::File>> {
+async fn try_read_managed_pi_package(entrypoint: &Path) -> Result<Option<std::fs::File>> {
     let Some(install_dir) = pi_local_install_dir().filter(|dir| entrypoint.starts_with(dir)) else {
         return Ok(None);
     };
-    let lease = try_lock_managed_pi_package(&install_dir, false)?.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "Screenpipe is updating Pi; retry after installation finishes",
-        )
-    })?;
-    Ok(Some(lease))
+    // A repair holds the exclusive lease for its whole install. Retry briefly
+    // instead of failing the spawn immediately: a transient repair should not
+    // make every pipe run error with "Screenpipe is updating Pi".
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(250);
+    let deadline = std::time::Instant::now() + RETRY;
+    loop {
+        match try_lock_managed_pi_package(&install_dir, false)? {
+            Some(lease) => return Ok(Some(lease)),
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "Screenpipe is updating Pi; retry after installation finishes",
+                    )
+                    .into());
+                }
+                tokio::time::sleep(STEP).await;
+            }
+        }
+    }
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {

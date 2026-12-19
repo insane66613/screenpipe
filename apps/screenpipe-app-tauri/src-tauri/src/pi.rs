@@ -16,7 +16,7 @@ use specta::Type;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use tauri::Manager;
 use tokio::sync::oneshot;
 
@@ -1523,6 +1523,51 @@ fn run_command_output(mut cmd: Command) -> Result<Output, String> {
     cmd.output().map_err(|e| format!("failed to spawn: {}", e))
 }
 
+/// Like [`run_command_output`], but kills the child and fails if it runs longer
+/// than `timeout`. Used for package installs, which hold the exclusive
+/// `.package.lock` lease for their whole duration — an unbounded hung installer
+/// would block every Pi spawn ("Screenpipe is updating Pi") until restart.
+fn run_command_output_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> Result<Output, String> {
+    apply_no_window(&mut cmd);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn: {}", e))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("wait failed: {e}"))? {
+            let stdout = child.stdout.take().map(|mut s| {
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf);
+                buf
+            });
+            let stderr = child.stderr.take().map(|mut s| {
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf);
+                buf
+            });
+            return Ok(Output {
+                status,
+                stdout: stdout.unwrap_or_default(),
+                stderr: stderr.unwrap_or_default(),
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "command timed out after {}s and was killed",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn format_install_failure(tool: &str, output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1691,7 +1736,10 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
         // app-managed dependency set as well.
         .args(PI_INSTALL_ARGS);
 
-    match run_command_output(bun_cmd) {
+    // Bounded: this runs while holding the exclusive .package.lock lease, so a
+    // hung installer must not block every Pi spawn until restart.
+    const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+    match run_command_output_with_timeout(bun_cmd, INSTALL_TIMEOUT) {
         Ok(output) if output.status.success() => verify_pi_package_install(install_dir),
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1703,7 +1751,7 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
                     "Pi bun install hit EPERM or crash/hardware-incompatibility failure; retrying with npm: {}",
                     bun_failure
                 );
-                match run_command_output(npm_install_command(install_dir)) {
+                match run_command_output_with_timeout(npm_install_command(install_dir), INSTALL_TIMEOUT) {
                     Ok(npm_output) if npm_output.status.success() => {
                         verify_pi_package_install(install_dir)
                     }
@@ -1738,12 +1786,30 @@ struct ManagedPiRepair {
 }
 
 fn managed_package_lease(install_dir: &Path, exclusive: bool) -> Result<std::fs::File, String> {
-    screenpipe_core::agents::pi::try_lock_managed_pi_package(install_dir, exclusive)
-        .map_err(|error| format!("Could not lock the managed Pi package: {error}"))?
-        .ok_or_else(|| {
-            "The managed Pi package is in use by another agent or installer. Pi repair is deferred."
-                .to_string()
-        })
+    // Repairs need the exclusive lease, which is blocked while any Pi session
+    // holds a shared one. Sessions are usually short-lived, so retry briefly
+    // before reporting "in use by another agent". This runs inside
+    // spawn_blocking, so a short synchronous wait is safe here.
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(500);
+    let deadline = std::time::Instant::now() + RETRY;
+    loop {
+        match screenpipe_core::agents::pi::try_lock_managed_pi_package(install_dir, exclusive) {
+            Ok(Some(lease)) => return Ok(lease),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "The managed Pi package is in use by another agent or installer. Pi repair is deferred."
+                            .to_string(),
+                    );
+                }
+                std::thread::sleep(STEP);
+            }
+            Err(error) => {
+                return Err(format!("Could not lock the managed Pi package: {error}"));
+            }
+        }
+    }
 }
 
 impl ManagedPiRepair {
@@ -1772,7 +1838,16 @@ impl ManagedPiRepair {
             }
         }
 
-        let _lease = managed_package_lease(install_dir, true)?;
+        // If a live Pi session still holds a shared lease, defer the repair
+        // instead of failing the caller: spawning surfaces real breakage,
+        // while a false-positive integrity failure should not kill the run.
+        let _lease = match managed_package_lease(install_dir, true) {
+            Ok(lease) => lease,
+            Err(error) => {
+                warn!("Managed Pi repair deferred: {error}");
+                return Ok(());
+            }
+        };
         let Some(reason) = local_pi_install_integrity_error(install_dir) else {
             *failure = None;
             return Ok(());
