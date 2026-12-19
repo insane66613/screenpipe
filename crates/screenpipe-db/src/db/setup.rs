@@ -45,7 +45,10 @@ fn bootstrap_disk_reserve_error(
 const SQLITE_HEADER_BYTES: usize = 100;
 
 /// How long a connection waits on a lock before SQLite returns `SQLITE_BUSY`.
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+// maintenance.rs restores this value on pooled connections as the literal
+// `PRAGMA busy_timeout = 5000`; keep them in sync.
+const _: () = assert!(SQLITE_BUSY_TIMEOUT.as_millis() == 5000);
 /// How long the read pool waits for a connection, including opening one.
 ///
 /// Opening a connection can itself wait on a lock for `SQLITE_BUSY_TIMEOUT`.

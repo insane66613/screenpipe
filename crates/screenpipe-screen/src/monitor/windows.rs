@@ -234,8 +234,22 @@ impl SafeMonitor {
     ) -> Result<NativeFrame> {
         let monitor_id = self.monitor_id;
         let persistent = self.recorder_capture.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        // Hold the privacy gate permit in this async frame instead of moving it
+        // into the blocking worker: spawn_blocking closures cannot be
+        // cancelled, so a worker stuck in a native readback or mask walk must
+        // not keep the gate closed forever (the "window-filtered capture is
+        // still busy" storm). The join below is bounded; on timeout this frame
+        // returns and drops the permit, unblocking the next capture.
+        let _permit = permit;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let latest_masks = move |width: u32, height: u32, qpc: i64| {
+                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("window-filtered capture cancelled"));
+                }
+                latest_masks(width, height, qpc)
+            };
             let mut guard = persistent
                 .lock()
                 .map_err(|_| anyhow::anyhow!("WGC recorder lock poisoned"))?;
@@ -266,8 +280,23 @@ impl SafeMonitor {
                 }
             }
             result
-        })
-        .await?
+        });
+        const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        match tokio::time::timeout(WORKER_TIMEOUT, work).await {
+            Ok(result) => result.map_err(|error| anyhow::anyhow!("capture task panicked: {error}"))?,
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::warn!(
+                    monitor_id,
+                    timeout_ms = WORKER_TIMEOUT.as_millis() as u64,
+                    "window-filtered capture worker timed out; releasing privacy gate"
+                );
+                return Err(anyhow::anyhow!(
+                    "window-filtered capture worker timed out after {}s",
+                    WORKER_TIMEOUT.as_secs()
+                ));
+            }
+        }
     }
 
     pub(crate) fn capture_image_blocking(&self, streaming: bool) -> Result<DynamicImage> {

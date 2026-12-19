@@ -7,6 +7,17 @@ use super::*;
 // Diagnostic threshold only: backlog does not establish a recording failure.
 const WAL_BACKLOG_WARNING_PAGES: i32 = 40_000;
 
+/// Pending WAL pages beyond which maintenance escalates from PASSIVE to a
+/// TRUNCATE checkpoint. ~400MB at 4KiB pages; PASSIVE alone can defer forever
+/// while long-lived reader snapshots exist, letting the WAL grow unbounded
+/// (observed: 228k pending pages, ~70s `quick_check` stalls, and write-lock
+/// contention that wedged frame persistence).
+const WAL_TRUNCATE_THRESHOLD_PAGES: i32 = 100_000;
+
+/// Escalate to a TRUNCATE checkpoint after this much continuous backlog even
+/// below the page threshold (30 minutes).
+const WAL_TRUNCATE_BACKLOG_SECS: u64 = 30 * 60;
+
 fn report_wal_checkpoint(
     busy: i32,
     log_pages: i32,
@@ -56,6 +67,40 @@ async fn run_guarded_routine_wal_checkpoint(
         return Ok(None);
     }
     run_routine_wal_checkpoint(pool).await.map(Some)
+}
+
+/// TRUNCATE checkpoint with a bounded wait for readers. The caller holds the
+/// process-wide writer coordinator, so capture writes are already serialized
+/// behind this; the busy_timeout bound only limits how long we wait for
+/// reader snapshots before giving up (busy=1) and retrying on a later tick.
+async fn run_truncate_wal_checkpoint(pool: &SqlitePool) -> Result<(i32, i32, i32), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    // 10s: long enough for short read snapshots to drain while the caller holds
+    // the process-wide writer coordinator, short enough that capture writes
+    // resume quickly when a reader holds on (busy=1, retry next tick).
+    sqlx::query("PRAGMA busy_timeout = 10000")
+        .execute(&mut *conn)
+        .await?;
+    let result = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&mut *conn)
+        .await;
+    // Restore the pool default. Kept in sync with `SQLITE_BUSY_TIMEOUT` by the
+    // const assertion in setup.rs.
+    sqlx::query("PRAGMA busy_timeout = 5000")
+        .execute(&mut *conn)
+        .await?;
+    let row = result?;
+    Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+async fn run_guarded_truncate_wal_checkpoint(
+    pool: &SqlitePool,
+    health: &crate::write_queue::WriteQueueHealth,
+) -> Result<Option<(i32, i32, i32)>, sqlx::Error> {
+    if health.is_hard_faulted() {
+        return Ok(None);
+    }
+    run_truncate_wal_checkpoint(pool).await.map(Some)
 }
 
 impl DatabaseManager {
@@ -1588,6 +1633,49 @@ impl DatabaseManager {
                         // Backlog is deferred checkpoint work, not a failed
                         // capture writer. Keep recording and retry PASSIVE.
                         report_wal_checkpoint(busy, log_pages, checkpointed, &mut backlog_since);
+                        // PASSIVE can defer indefinitely while reader snapshots
+                        // exist, letting the WAL grow unbounded. Escalate to a
+                        // TRUNCATE checkpoint (bounded reader wait) once the
+                        // backlog is large or has persisted too long, so the WAL
+                        // file cannot wedge quick_check and write-lock budgets.
+                        let pending_pages = log_pages.saturating_sub(checkpointed);
+                        let backlog_secs = backlog_since
+                            .as_ref()
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        if pending_pages > WAL_TRUNCATE_THRESHOLD_PAGES
+                            || backlog_secs > WAL_TRUNCATE_BACKLOG_SECS
+                        {
+                            match run_guarded_truncate_wal_checkpoint(&pool, &write_queue_health).await
+                            {
+                                Ok(Some((busy, log_pages, checkpointed))) => {
+                                    let pending = log_pages.saturating_sub(checkpointed);
+                                    if busy == 1 || pending > 0 {
+                                        warn!(
+                                            busy,
+                                            log_pages,
+                                            checkpointed,
+                                            pending,
+                                            "wal maintenance: TRUNCATE checkpoint incomplete; readers still hold snapshots, will retry next tick"
+                                        );
+                                    } else {
+                                        info!(
+                                            log_pages,
+                                            checkpointed,
+                                            "wal maintenance: WAL truncated, backlog cleared"
+                                        );
+                                    }
+                                    backlog_since = None;
+                                }
+                                Ok(None) => {
+                                    error!(
+                                        "wal maintenance: truncate checkpoint blocked after SQLite hard fault; stopping maintenance for this database generation"
+                                    );
+                                    return;
+                                }
+                                Err(e) => warn!("wal truncate checkpoint failed: {}", e),
+                            }
+                        }
                     }
                     Ok(None) => {
                         error!(

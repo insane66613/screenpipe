@@ -487,8 +487,11 @@ pub(super) async fn capture_filtered(
     let filters = filters.clone();
     let excluded_ids = excluded_ids.to_vec();
     let monitor = monitor.clone();
+    // The gate permit stays in this async frame (not moved into the blocking
+    // worker): on the bounded join timeout below the frame returns and drops
+    // the permit, so a stuck worker cannot wedge the gate forever.
+    let _permit = permit;
     let work = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         privacy
             .inner
             .lock()
@@ -555,9 +558,16 @@ async fn capture_streaming_cpu(
     excluded_ids: &[u32],
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<super::CapturedPixels> {
-    let candidate = monitor
-        .capture_native_frame_at_geometry(Some(geometry.clone()))
-        .await?;
+    // Hold the gate permit in this async frame; every blocking stage below is
+    // bounded, so on timeout the frame returns and the permit is released
+    // instead of leaking into an uncancellable worker.
+    let _permit = permit;
+    let candidate = tokio::time::timeout(
+        Duration::from_secs(10),
+        monitor.capture_native_frame_at_geometry(Some(geometry.clone())),
+    )
+    .await
+    .map_err(|_| anyhow!("window-filtered capture timed out waiting for the recorder"))??;
     let privacy = monitor.privacy_session();
     let masks = if (candidate.image.width(), candidate.image.height())
         == (geometry.width, geometry.height)
@@ -571,8 +581,7 @@ async fn capture_streaming_cpu(
     } else {
         None
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let work = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "screenshot-benchmark")]
         privacy
             .redaction_work
@@ -599,9 +608,11 @@ async fn capture_streaming_cpu(
             candidate.sequence,
             candidate.captured_at,
         ))
-    })
-    .await
-    .context("Windows streaming mask worker failed")??;
+    });
+    let result = tokio::time::timeout(Duration::from_secs(5), work)
+        .await
+        .map_err(|_| anyhow!("Windows streaming mask worker timed out"))?
+        .context("Windows streaming mask worker failed")??;
     Ok(mark_unverified_if_geometry_changed(
         monitor, &geometry, result,
     ))
