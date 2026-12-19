@@ -320,7 +320,18 @@ impl DatabaseManager {
         .bind(&end)
         .fetch_all(&self.pool);
 
-        let (frames, ui_events, audio) = tokio::try_join!(frames, ui_events, audio)?;
+        // These range scans can take tens of seconds on a multi-GB database.
+        // Hold a heavy-read permit (caps concurrent heavy reads pool-wide) and
+        // run the three scans sequentially on one connection so a reconcile
+        // refresh can never starve the shared read pool.
+        let _heavy = self
+            .heavy_read_semaphore
+            .acquire()
+            .await
+            .map_err(|_| SqlxError::Protocol("heavy_read_semaphore closed".to_string()))?;
+        let frames = frames.await?;
+        let ui_events = ui_events.await?;
+        let audio = audio.await?;
         let mut observations = Vec::with_capacity(frames.len() + ui_events.len() + audio.len());
         observations.extend(frames.into_iter().map(Into::into));
         observations.extend(ui_events.into_iter().map(Into::into));

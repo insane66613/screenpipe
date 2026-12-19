@@ -16,7 +16,7 @@ use screenpipe_db::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub const ACTIVITY_LEDGER_PRODUCER: &str = "deterministic-v1";
 const UNOBSERVED_GAP: ChronoDuration = ChronoDuration::minutes(5);
@@ -38,23 +38,20 @@ pub async fn reconcile_range(
     // writes ("another writer held the SQLite write lock"). Each chunk's read
     // and write are also bounded so a stuck chunk rolls back instead of
     // holding the coordinator forever.
-    const CHUNK: ChronoDuration = ChronoDuration::hours(6);
-    const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+    const CHUNK: ChronoDuration = ChronoDuration::hours(2);
+    const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
     let mut cursor = range_start;
     while cursor < range_end {
         let chunk_end = (cursor + CHUNK).min(range_end);
-        let observations = tokio::time::timeout(
-            CHUNK_TIMEOUT,
-            db.load_activity_ledger_observations(cursor, chunk_end),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("activity ledger observation load timed out for chunk {cursor}..{chunk_end}")
-        })??;
-        let (tasks, intervals) = build_ledger(observations, cursor, chunk_end);
-        let interval_count = intervals.len();
-        tokio::time::timeout(
-            CHUNK_TIMEOUT,
+        // A chunk that exceeds its budget is skipped (its transaction rolled
+        // back, so the previously reconciled data for that range is retained)
+        // instead of failing the whole refresh or holding the write
+        // coordinator indefinitely.
+        let chunk_result = async {
+            let observations = db
+                .load_activity_ledger_observations(cursor, chunk_end)
+                .await?;
+            let (tasks, intervals) = build_ledger(observations, cursor, chunk_end);
             db.reconcile_activity_ledger_checked(
                 ACTIVITY_LEDGER_PRODUCER,
                 cursor,
@@ -62,20 +59,28 @@ pub async fn reconcile_range(
                 &tasks,
                 &intervals,
                 revocation,
-            ),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("activity ledger reconcile timed out for chunk {cursor}..{chunk_end}")
-        })??;
-        debug!(
-            producer = ACTIVITY_LEDGER_PRODUCER,
-            tasks = tasks.len(),
-            intervals = interval_count,
-            start = %cursor,
-            end = %chunk_end,
-            "activity ledger reconciled"
-        );
+            )
+            .await?;
+            Ok::<_, anyhow::Error>((tasks.len(), intervals.len()))
+        };
+        match tokio::time::timeout(CHUNK_TIMEOUT, chunk_result).await {
+            Ok(Ok((task_count, interval_count))) => {
+                debug!(
+                    producer = ACTIVITY_LEDGER_PRODUCER,
+                    tasks = task_count,
+                    intervals = interval_count,
+                    start = %cursor,
+                    end = %chunk_end,
+                    "activity ledger reconciled"
+                );
+            }
+            Ok(Err(error)) => {
+                warn!(start = %cursor, end = %chunk_end, error = %error, "activity ledger chunk skipped after error; keeping previous data");
+            }
+            Err(_) => {
+                warn!(start = %cursor, end = %chunk_end, "activity ledger chunk timed out; rolled back, keeping previous data");
+            }
+        }
         cursor = chunk_end;
     }
     Ok(true)
