@@ -38,7 +38,8 @@ describe("chat sidebar hydration", () => {
     expect(CHAT_SIDEBAR_HYDRATION_OPTIONS).toEqual({
       limit: CHAT_HISTORY_INITIAL_LIMIT,
       includeHidden: true,
-      excludeImportedRecents: true,
+      // Local dev build keeps imported conversations hydrated.
+      excludeImportedRecents: false,
     });
   });
 });

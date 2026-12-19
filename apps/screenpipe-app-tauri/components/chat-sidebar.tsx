@@ -30,7 +30,6 @@
  * survives app restart. Delete removes the file.
  */
 
-import { isLocalWorkflowTask } from "@/lib/workflows/task-names";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { useInterval } from "@/lib/hooks/use-interval";
@@ -174,7 +173,9 @@ const SIDEBAR_CAP = 8;
 export const CHAT_SIDEBAR_HYDRATION_OPTIONS = {
   limit: CHAT_HISTORY_INITIAL_LIMIT,
   includeHidden: true,
-  excludeImportedRecents: true,
+  // Local dev build: keep imported conversations (codex/claude) hydrated —
+  // upstream hid them from Recents, making imported chats look missing.
+  excludeImportedRecents: false,
 } as const;
 const PIPE_RUNS_PER_GROUP = 10;
 const DELETED_PIPE_EXECUTIONS_KEY = "screenpipe:deleted-pipe-executions";
@@ -614,7 +615,8 @@ export function ChatSidebar({
   const { pinned, recents, pipes, archived } = useVisibleChatSections();
   const [recentSort, setRecentSort] = useState<RecentSort>(readRecentSort);
   const visibleRecents = useMemo(
-    () => sortRecents(recents.filter((session) => !session.importedFrom), recentSort),
+    // Local dev build: do not drop imported conversations from Recents.
+    () => sortRecents(recents, recentSort),
     [recents, recentSort],
   );
   const changeRecentSort = useCallback((sort: string) => {
@@ -907,7 +909,9 @@ export function ChatSidebar({
       pipeInventoryAuthoritative,
     );
 
-    return orderedNames.filter(name => !isLocalWorkflowTask(name)).map((name) => {
+    // Local dev build: keep workflow automations in the sidebar (upstream
+    // filtered them out with isLocalWorkflowTask, hiding them from the list).
+    return orderedNames.map((name) => {
       const inventoryItem = pipeInventory.find((pipe) => pipe.name === name);
       // Keep a newly completed run visible before the activity inventory
       // refreshes, while deduping the same saved row returned by both sources.
