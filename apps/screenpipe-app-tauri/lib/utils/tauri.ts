@@ -3015,8 +3015,8 @@ async writeBrowserLogs(entries: BrowserLogEntry[]) : Promise<void> {
 
 /** user-defined constants **/
 
-export const DEFAULT_SCREENSHOT_FRAME_RATE = 2 as const;
 export const MAX_SCREENSHOT_FRAME_RATE = 2147483647 as const;
+export const DEFAULT_SCREENSHOT_FRAME_RATE = 2 as const;
 
 /** user-defined types **/
 

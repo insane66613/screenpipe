@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_legacy_workflow_pipes_are_not_bundled_and_existing_copies_are_disabled() {
+    fn retired_legacy_workflow_pipes_are_not_bundled_but_existing_copies_stay_enabled() {
         let dir = tempfile::tempdir().unwrap();
         let pipes_dir = dir.path().join("pipes");
         std::fs::create_dir_all(&pipes_dir).unwrap();
@@ -1139,9 +1139,11 @@ mod tests {
                 "{retired} should not be installed on fresh setups"
             );
         }
+        // Local dev build: existing legacy copies are left untouched (stay
+        // enabled) — the #8066 disable loop was removed so user workflow
+        // automations are not wiped on startup.
         let content = std::fs::read_to_string(&legacy_file).unwrap();
-        assert!(content.contains("\nenabled: false\n"));
-        assert!(!content.contains("\nenabled: true\n"));
+        assert!(content.contains("\nenabled: true\n"));
     }
     #[test]
     fn retires_gemma_media_in_existing_builtin_without_changing_frontmatter() {
