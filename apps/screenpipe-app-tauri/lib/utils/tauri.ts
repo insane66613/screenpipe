@@ -3886,8 +3886,9 @@ includedWindows: string[];
  */
 ignoredUrls?: UrlRule[];
 /**
- * Strict browser hostname allowlist. Browser windows without a positively
- * detected matching URL are skipped; native apps follow app/window rules.
+ * Browser hostname allowlist. Confirmed browser URLs on non-matching
+ * hostnames are skipped; native apps and unconfirmed browser tabs remain
+ * unaffected.
  */
 includedUrls?: DomainRule[];
 /**
