@@ -32,28 +32,52 @@ pub async fn reconcile_range(
     if !db.activity_sources_ready(range_start, range_end).await? {
         return Ok(false);
     }
-    let observations = db
-        .load_activity_ledger_observations(range_start, range_end)
-        .await?;
-    let (tasks, intervals) = build_ledger(observations, range_start, range_end);
-    let interval_count = intervals.len();
-    db.reconcile_activity_ledger_checked(
-        ACTIVITY_LEDGER_PRODUCER,
-        range_start,
-        range_end,
-        &tasks,
-        &intervals,
-        revocation,
-    )
-    .await?;
-    debug!(
-        producer = ACTIVITY_LEDGER_PRODUCER,
-        tasks = tasks.len(),
-        intervals = interval_count,
-        start = %range_start,
-        end = %range_end,
-        "activity ledger reconciled"
-    );
+    // Chunk long ranges into <=1-day slices. Each slice gets its own small
+    // write transaction: a single multi-day reconcile on a multi-GB database
+    // holds the process-wide write coordinator for minutes and wedges capture
+    // writes ("another writer held the SQLite write lock"). Each chunk's read
+    // and write are also bounded so a stuck chunk rolls back instead of
+    // holding the coordinator forever.
+    const CHUNK: ChronoDuration = ChronoDuration::hours(6);
+    const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+    let mut cursor = range_start;
+    while cursor < range_end {
+        let chunk_end = (cursor + CHUNK).min(range_end);
+        let observations = tokio::time::timeout(
+            CHUNK_TIMEOUT,
+            db.load_activity_ledger_observations(cursor, chunk_end),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("activity ledger observation load timed out for chunk {cursor}..{chunk_end}")
+        })??;
+        let (tasks, intervals) = build_ledger(observations, cursor, chunk_end);
+        let interval_count = intervals.len();
+        tokio::time::timeout(
+            CHUNK_TIMEOUT,
+            db.reconcile_activity_ledger_checked(
+                ACTIVITY_LEDGER_PRODUCER,
+                cursor,
+                chunk_end,
+                &tasks,
+                &intervals,
+                revocation,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("activity ledger reconcile timed out for chunk {cursor}..{chunk_end}")
+        })??;
+        debug!(
+            producer = ACTIVITY_LEDGER_PRODUCER,
+            tasks = tasks.len(),
+            intervals = interval_count,
+            start = %cursor,
+            end = %chunk_end,
+            "activity ledger reconciled"
+        );
+        cursor = chunk_end;
+    }
     Ok(true)
 }
 
