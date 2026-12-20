@@ -1082,4 +1082,63 @@ mod tests {
         assert!(perms.is_day_allowed(Weekday::Mon));
         assert!(!perms.is_day_allowed(Weekday::Sat));
     }
+
+    /// The workflow pipe manifests grant exactly the three endpoints the pi
+    /// mcp-bridge extension calls (list servers, list a server's tools, call a
+    /// tool) — not the wildcard `/mcp-servers/*` management surface.
+    #[test]
+    fn narrowed_mcp_grants_cover_bridge_endpoints_only() {
+        let config = PipeConfig {
+            name: "workflow-discover".to_string(),
+            schedule: "manual".to_string(),
+            enabled: true,
+            agent: "pi".to_string(),
+            model: "claude-haiku-4-5".to_string(),
+            provider: None,
+            cloud_agent: None,
+            effort: crate::pipes::PipeEffort::Low,
+            preset: vec![],
+            permissions: PipePermissionsConfig::Rules {
+                allow: vec![
+                    "Api(GET /mcp-servers)".to_string(),
+                    "Api(GET /mcp-servers/*/tools)".to_string(),
+                    "Api(POST /mcp-servers/*/call)".to_string(),
+                ],
+                deny: vec![],
+                time: None,
+                days: None,
+            },
+            connections: vec![],
+            timeout: None,
+            source_slug: None,
+            installed_version: None,
+            source_hash: None,
+            subagent: false,
+            history: false,
+            run_in: None,
+            privacy_filter: false,
+            artifacts: vec![],
+            trigger: None,
+            schedule_config: None,
+            config: std::collections::HashMap::new(),
+        };
+        let perms = PipePermissions::from_config(&config);
+
+        // mcp-bridge.ts endpoints — allowed.
+        assert!(perms.is_endpoint_allowed("GET", "/mcp-servers"));
+        assert!(perms.is_endpoint_allowed("GET", "/mcp-servers/linear/tools"));
+        assert!(perms.is_endpoint_allowed("POST", "/mcp-servers/linear/call"));
+
+        // Management / oauth / registry surface — denied.
+        assert!(!perms.is_endpoint_allowed("GET", "/mcp-servers/linear"));
+        assert!(!perms.is_endpoint_allowed("PUT", "/mcp-servers/linear"));
+        assert!(!perms.is_endpoint_allowed("DELETE", "/mcp-servers/linear"));
+        assert!(!perms.is_endpoint_allowed("POST", "/mcp-servers/linear/test"));
+        assert!(!perms.is_endpoint_allowed("POST", "/mcp-servers/test"));
+        assert!(!perms.is_endpoint_allowed("GET", "/mcp-servers/registry"));
+        assert!(!perms.is_endpoint_allowed("GET", "/mcp-servers/linear/oauth/status"));
+        assert!(!perms.is_endpoint_allowed("POST", "/mcp-servers/linear/oauth/start"));
+        assert!(!perms.is_endpoint_allowed("POST", "/mcp-servers/linear/oauth/disconnect"));
+        assert!(!perms.is_endpoint_allowed("GET", "/mcp-servers/linear/oauth/callback"));
+    }
 }
