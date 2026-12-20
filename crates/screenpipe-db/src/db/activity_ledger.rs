@@ -416,6 +416,59 @@ impl DatabaseManager {
             }
         }
 
+        // Preserve the tail of intervals that cross BOTH boundaries of this
+        // range: split each into a prefix (trimmed by the left-boundary handling
+        // below) and a tail row starting at the range end, re-pointing the
+        // tail's actions/evidence. Without this, trimming the prefix would
+        // destroy everything past the range end — including data belonging to
+        // neighboring chunks that may never be rebuilt if they fail.
+        let double_crossers: Vec<(i64, String, i64, String, String, f64)> = sqlx::query_as(
+            "SELECT id, interval_key, task_id, end_at, state, confidence \
+             FROM activity_intervals \
+             WHERE producer = ?1 AND start_at < ?2 AND end_at > ?3",
+        )
+        .bind(producer)
+        .bind(&range_start_text)
+        .bind(&range_end_text)
+        .fetch_all(&mut **tx.conn())
+        .await?;
+        for (old_id, old_key, task_id, end_at, state, confidence) in double_crossers {
+            let tail_key = format!("{old_key}|tail@{range_end_text}");
+            let tail_id: i64 = sqlx::query_scalar(
+                "INSERT INTO activity_intervals \
+                 (interval_key, task_id, start_at, end_at, state, confidence, producer) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 RETURNING id",
+            )
+            .bind(&tail_key)
+            .bind(task_id)
+            .bind(&range_end_text)
+            .bind(&end_at)
+            .bind(&state)
+            .bind(confidence)
+            .bind(producer)
+            .fetch_one(&mut **tx.conn())
+            .await?;
+            sqlx::query(
+                "UPDATE activity_actions SET interval_id = ?1 \
+                 WHERE interval_id = ?2 AND occurred_at >= ?3",
+            )
+            .bind(tail_id)
+            .bind(old_id)
+            .bind(&range_end_text)
+            .execute(&mut **tx.conn())
+            .await?;
+            sqlx::query(
+                "UPDATE activity_evidence SET interval_id = ?1 \
+                 WHERE interval_id = ?2 AND occurred_at >= ?3",
+            )
+            .bind(tail_id)
+            .bind(old_id)
+            .bind(&range_end_text)
+            .execute(&mut **tx.conn())
+            .await?;
+        }
+
         // Preserve the finalized prefix of a segment crossing the reconciliation
         // watermark, then replace everything beginning inside the trailing range.
         sqlx::query(
@@ -450,9 +503,52 @@ impl DatabaseManager {
         .bind(&range_start_text)
         .execute(&mut **tx.conn())
         .await?;
+        // Preserve the tail of intervals that start inside this range but end
+        // past it: drop their in-range actions/evidence (rebuilt below) and
+        // shift the surviving tail to start at the range end, so a neighboring
+        // chunk — or a failed one — never loses the portion past the boundary.
+        sqlx::query(
+            "DELETE FROM activity_actions WHERE interval_id IN (\
+                 SELECT id FROM activity_intervals \
+                 WHERE producer = ?1 AND start_at >= ?2 AND start_at < ?3 \
+                   AND end_at > ?3) \
+             AND occurred_at < ?3",
+        )
+        .bind(producer)
+        .bind(&range_start_text)
+        .bind(&range_end_text)
+        .execute(&mut **tx.conn())
+        .await?;
+        sqlx::query(
+            "DELETE FROM activity_evidence WHERE interval_id IN (\
+                 SELECT id FROM activity_intervals \
+                 WHERE producer = ?1 AND start_at >= ?2 AND start_at < ?3 \
+                   AND end_at > ?3) \
+             AND occurred_at < ?3",
+        )
+        .bind(producer)
+        .bind(&range_start_text)
+        .bind(&range_end_text)
+        .execute(&mut **tx.conn())
+        .await?;
+        sqlx::query(
+            "UPDATE activity_intervals SET start_at = ?3, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE producer = ?1 AND start_at >= ?2 AND start_at < ?3 \
+               AND end_at > ?3",
+        )
+        .bind(producer)
+        .bind(&range_start_text)
+        .bind(&range_end_text)
+        .execute(&mut **tx.conn())
+        .await?;
+        // Delete only intervals fully contained in the range; crossing tails
+        // were preserved above. Deleting an interval cascades to the actions
+        // and evidence that remain attached to it.
         sqlx::query(
             "DELETE FROM activity_intervals \
-             WHERE producer = ?1 AND start_at >= ?2 AND start_at < ?3",
+             WHERE producer = ?1 AND start_at >= ?2 AND start_at < ?3 \
+               AND end_at <= ?3",
         )
         .bind(producer)
         .bind(&range_start_text)
@@ -1009,6 +1105,175 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].start_at, "2026-08-17T09:00:00+00:00");
         assert_eq!(rows[1].start_at, "2026-08-17T09:20:00+00:00");
+    }
+
+    /// One interval draft spanning [start, end] with an action+evidence pair at
+    /// each of `action_times`, backed by real ui_events rows.
+    async fn spanning_drafts(
+        db: &DatabaseManager,
+        start: &str,
+        end: &str,
+        action_times: &[&str],
+    ) -> (Vec<ActivityTaskDraft>, Vec<ActivityIntervalDraft>) {
+        let (tasks, _) = drafts(0);
+        let mut actions = Vec::new();
+        let mut evidence = Vec::new();
+        for (i, t) in action_times.iter().enumerate() {
+            let mut tx = db.begin_immediate_with_retry().await.unwrap();
+            let source_id: i64 = sqlx::query_scalar(
+                "INSERT INTO ui_events (timestamp, relative_ms, event_type, app_name) \
+                 VALUES (?1, 0, 'click', 'Browser') RETURNING id",
+            )
+            .bind(t)
+            .fetch_one(&mut **tx.conn())
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            actions.push(ActivityActionDraft {
+                action_key: format!("action-{i}"),
+                occurred_at: at(t),
+                action_type: "click".to_string(),
+                summary: format!("Action {i}"),
+                app_name: Some("Browser".to_string()),
+                confidence: 0.9,
+                source_type: "ui_event".to_string(),
+                source_id,
+            });
+            evidence.push(ActivityEvidenceDraft {
+                source_type: "ui_event".to_string(),
+                source_id,
+                occurred_at: at(t),
+                action_key: Some(format!("action-{i}")),
+            });
+        }
+        let interval = ActivityIntervalDraft {
+            interval_key: format!("interval-{start}-{end}"),
+            task_key: "task".to_string(),
+            start_at: at(start),
+            end_at: at(end),
+            state: "final".to_string(),
+            confidence: 0.8,
+            actions,
+            evidence,
+        };
+        (tasks, vec![interval])
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_the_tail_past_the_range_end() {
+        let (db, _dir) = test_db().await;
+        let (tasks, intervals) = spanning_drafts(
+            &db,
+            "2026-08-17T09:05:00Z",
+            "2026-08-17T09:25:00Z",
+            &["2026-08-17T09:06:00Z", "2026-08-17T09:24:00Z"],
+        )
+        .await;
+        db.reconcile_activity_ledger(
+            "deterministic-v1",
+            at("2026-08-17T09:00:00Z"),
+            at("2026-08-17T09:30:00Z"),
+            &tasks,
+            &intervals,
+        )
+        .await
+        .unwrap();
+
+        // A chunked reconcile of [09:00, 09:10) rebuilds nothing. The interval
+        // starts inside the chunk but ends past it; the old start_at-matched
+        // DELETE destroyed the whole row including the [09:10, 09:25] tail.
+        db.reconcile_activity_ledger(
+            "deterministic-v1",
+            at("2026-08-17T09:00:00Z"),
+            at("2026-08-17T09:10:00Z"),
+            &tasks,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let rows = db
+            .list_activity_ledger(
+                at("2026-08-17T09:00:00Z"),
+                at("2026-08-17T09:30:00Z"),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "tail row must survive: {rows:?}");
+        let tail = &rows[0];
+        assert_eq!(tail.start_at, "2026-08-17T09:10:00+00:00");
+        assert_eq!(tail.end_at, "2026-08-17T09:25:00+00:00");
+        assert_eq!(
+            tail.evidence_count, 1,
+            "post-boundary evidence must be preserved"
+        );
+        assert_eq!(tail.actions.len(), 1);
+        assert_eq!(tail.actions[0].occurred_at, "2026-08-17T09:24:00+00:00");
+    }
+
+    #[tokio::test]
+    async fn reconcile_splits_intervals_crossing_both_boundaries() {
+        let (db, _dir) = test_db().await;
+        let (tasks, intervals) = spanning_drafts(
+            &db,
+            "2026-08-17T08:50:00Z",
+            "2026-08-17T09:50:00Z",
+            &[
+                "2026-08-17T08:55:00Z",
+                "2026-08-17T09:05:00Z",
+                "2026-08-17T09:45:00Z",
+            ],
+        )
+        .await;
+        db.reconcile_activity_ledger(
+            "deterministic-v1",
+            at("2026-08-17T08:30:00Z"),
+            at("2026-08-17T10:00:00Z"),
+            &tasks,
+            &intervals,
+        )
+        .await
+        .unwrap();
+
+        // Chunked reconcile of [09:00, 09:10): the interval crosses both
+        // boundaries. The prefix must be finalized at 09:00, the tail must
+        // survive from 09:10 with its post-boundary action, and the in-range
+        // action must be replaced (here: dropped, since the chunk rebuilt
+        // nothing).
+        db.reconcile_activity_ledger(
+            "deterministic-v1",
+            at("2026-08-17T09:00:00Z"),
+            at("2026-08-17T09:10:00Z"),
+            &tasks,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let rows = db
+            .list_activity_ledger(
+                at("2026-08-17T08:30:00Z"),
+                at("2026-08-17T10:00:00Z"),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "prefix and tail rows must survive: {rows:?}");
+        let prefix = &rows[0];
+        assert_eq!(prefix.start_at, "2026-08-17T08:50:00+00:00");
+        assert_eq!(prefix.end_at, "2026-08-17T09:00:00+00:00");
+        assert_eq!(prefix.state, "final");
+        assert_eq!(prefix.actions.len(), 1);
+        assert_eq!(prefix.actions[0].occurred_at, "2026-08-17T08:55:00+00:00");
+        let tail = &rows[1];
+        assert_eq!(tail.start_at, "2026-08-17T09:10:00+00:00");
+        assert_eq!(tail.end_at, "2026-08-17T09:50:00+00:00");
+        assert_eq!(tail.actions.len(), 1);
+        assert_eq!(tail.actions[0].occurred_at, "2026-08-17T09:45:00+00:00");
+        assert_eq!(tail.evidence_count, 1);
     }
 
     #[tokio::test]

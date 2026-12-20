@@ -23,36 +23,66 @@ const UNOBSERVED_GAP: ChronoDuration = ChronoDuration::minutes(5);
 const LIVE_TAIL: ChronoDuration = ChronoDuration::minutes(1);
 const FINALIZATION_DELAY: ChronoDuration = ChronoDuration::minutes(5);
 
+/// Outcome of a chunked reconcile. A partial refresh must never be reported
+/// as complete: the watermark (last_reconciled_at) only covers the committed
+/// prefix, and tails past a failed chunk are preserved by the write path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileStatus {
+    /// Every chunk committed; the watermark advanced to range_end.
+    Complete,
+    /// Stopped at the first failed chunk; only the prefix before it was
+    /// refreshed and the watermark never advanced past the gap.
+    Partial,
+    /// Sources were not ready; nothing was attempted.
+    NotReady,
+}
+
 pub async fn reconcile_range(
     db: &DatabaseManager,
     range_start: DateTime<Utc>,
     range_end: DateTime<Utc>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<ReconcileStatus> {
     let revocation = db.release_revocation().await?;
     if !db.activity_sources_ready(range_start, range_end).await? {
-        return Ok(false);
+        return Ok(ReconcileStatus::NotReady);
     }
-    // Chunk long ranges into <=1-day slices. Each slice gets its own small
+    // Chunk long ranges into <=2h slices. Each slice gets its own small
     // write transaction: a single multi-day reconcile on a multi-GB database
     // holds the process-wide write coordinator for minutes and wedges capture
-    // writes ("another writer held the SQLite write lock"). Each chunk's read
-    // and write are also bounded so a stuck chunk rolls back instead of
-    // holding the coordinator forever.
+    // writes ("another writer held the SQLite write lock").
     const CHUNK: ChronoDuration = ChronoDuration::hours(2);
-    const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    // The timeout bounds ONLY the read phase. build_ledger and the write
+    // transaction are synchronous and bounded by the chunk size; preempting
+    // them mid-commit would leave the outcome unknown (the commit may have
+    // landed), so the write phase always runs to a known committed or
+    // rolled-back result. A failed chunk stops the loop: the watermark never
+    // advances past a gap.
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
     let mut cursor = range_start;
     while cursor < range_end {
         let chunk_end = (cursor + CHUNK).min(range_end);
-        // A chunk that exceeds its budget is skipped (its transaction rolled
-        // back, so the previously reconciled data for that range is retained)
-        // instead of failing the whole refresh or holding the write
-        // coordinator indefinitely.
-        let chunk_result = async {
-            let observations = db
-                .load_activity_ledger_observations(cursor, chunk_end)
-                .await?;
-            let (tasks, intervals) = build_ledger(observations, cursor, chunk_end);
-            db.reconcile_activity_ledger_checked(
+        let observations = match tokio::time::timeout(
+            READ_TIMEOUT,
+            db.load_activity_ledger_observations(cursor, chunk_end),
+        )
+        .await
+        {
+            Ok(Ok(observations)) => observations,
+            Ok(Err(error)) => {
+                warn!(start = %cursor, end = %chunk_end, error = %error, "activity ledger chunk read failed; stopping at the gap");
+                return Ok(ReconcileStatus::Partial);
+            }
+            Err(_) => {
+                warn!(start = %cursor, end = %chunk_end, "activity ledger chunk read timed out; stopping at the gap");
+                return Ok(ReconcileStatus::Partial);
+            }
+        };
+        let (tasks, intervals) = build_ledger(observations, cursor, chunk_end);
+        // The write phase runs to completion: one bounded transaction per
+        // chunk, atomically committed or rolled back. On failure the chunk's
+        // previous data is retained and the loop stops at the gap.
+        if let Err(error) = db
+            .reconcile_activity_ledger_checked(
                 ACTIVITY_LEDGER_PRODUCER,
                 cursor,
                 chunk_end,
@@ -60,30 +90,22 @@ pub async fn reconcile_range(
                 &intervals,
                 revocation,
             )
-            .await?;
-            Ok::<_, anyhow::Error>((tasks.len(), intervals.len()))
-        };
-        match tokio::time::timeout(CHUNK_TIMEOUT, chunk_result).await {
-            Ok(Ok((task_count, interval_count))) => {
-                debug!(
-                    producer = ACTIVITY_LEDGER_PRODUCER,
-                    tasks = task_count,
-                    intervals = interval_count,
-                    start = %cursor,
-                    end = %chunk_end,
-                    "activity ledger reconciled"
-                );
-            }
-            Ok(Err(error)) => {
-                warn!(start = %cursor, end = %chunk_end, error = %error, "activity ledger chunk skipped after error; keeping previous data");
-            }
-            Err(_) => {
-                warn!(start = %cursor, end = %chunk_end, "activity ledger chunk timed out; rolled back, keeping previous data");
-            }
+            .await
+        {
+            warn!(start = %cursor, end = %chunk_end, error = %error, "activity ledger chunk write failed; rolled back, stopping at the gap");
+            return Ok(ReconcileStatus::Partial);
         }
+        debug!(
+            producer = ACTIVITY_LEDGER_PRODUCER,
+            tasks = tasks.len(),
+            intervals = intervals.len(),
+            start = %cursor,
+            end = %chunk_end,
+            "activity ledger reconciled"
+        );
         cursor = chunk_end;
     }
-    Ok(true)
+    Ok(ReconcileStatus::Complete)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -748,5 +770,44 @@ mod tests {
 
         assert_eq!(identity.task_title, "screenpipe pull requests");
         assert_eq!(identity.confidence(), 0.8);
+    }
+
+    #[tokio::test]
+    async fn reconcile_range_completes_and_advances_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = screenpipe_db::DatabaseManager::new(
+            dir.path().join("db.sqlite").to_str().unwrap(),
+            screenpipe_config::DbConfig::default(),
+        )
+        .await
+        .unwrap();
+        db.execute_raw_sql_write(
+            "INSERT INTO frames (timestamp, app_name, window_name, focused) \
+             VALUES ('2026-08-17T09:00:00Z', 'Browser', 'Ticket 42', 1)",
+        )
+        .await
+        .unwrap();
+
+        let status = reconcile_range(&db, at("2026-08-17T09:00:00Z"), at("2026-08-17T09:10:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(status, ReconcileStatus::Complete);
+
+        let watermark = db
+            .activity_ledger_last_reconciled_at(ACTIVITY_LEDGER_PRODUCER)
+            .await
+            .unwrap();
+        assert_eq!(watermark, Some(at("2026-08-17T09:10:00Z")));
+
+        let rows = db
+            .list_activity_ledger(
+                at("2026-08-17T09:00:00Z"),
+                at("2026-08-17T09:10:00Z"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "reconcile must produce intervals");
     }
 }

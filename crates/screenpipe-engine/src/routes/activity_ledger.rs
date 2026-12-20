@@ -131,8 +131,9 @@ pub async fn get_activity_ledger(
     if query.end_time - query.start_time > Duration::days(31) {
         return Err(bad_request("activity ledger ranges are limited to 31 days"));
     }
+    let mut partial_refresh = false;
     let sources_ready = if query.refresh {
-        crate::activity_ledger::reconcile_range(&state.db, query.start_time, query.end_time)
+        match crate::activity_ledger::reconcile_range(&state.db, query.start_time, query.end_time)
             .await
             .map_err(|error| {
                 error!(%error, "activity ledger generation failed");
@@ -140,7 +141,16 @@ pub async fn get_activity_ledger(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     JsonResponse(json!({"error": "activity ledger generation failed"})),
                 )
-            })?
+            })? {
+            crate::activity_ledger::ReconcileStatus::Complete => true,
+            crate::activity_ledger::ReconcileStatus::NotReady => false,
+            crate::activity_ledger::ReconcileStatus::Partial => {
+                // The committed prefix is usable, but a chunk failed and the
+                // watermark stopped at the gap; report the refresh as partial.
+                partial_refresh = true;
+                true
+            }
+        }
     } else {
         state.db.activity_sources_ready(query.start_time, query.end_time)
             .await.map_err(|error| {
@@ -176,6 +186,8 @@ pub async fn get_activity_ledger(
     );
     let data_status = if !sources_ready {
         "privacy_processing"
+    } else if partial_refresh {
+        "partial"
     } else if intervals.is_empty() {
         "empty"
     } else {
