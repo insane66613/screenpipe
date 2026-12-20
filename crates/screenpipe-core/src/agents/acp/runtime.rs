@@ -2928,8 +2928,20 @@ const MINIMUM_VIBE_ACP_VERSION: (u64, u64, u64) = (3, 2, 2);
 /// 3.2.2-alpha.1 < 3.2.2), which `semver_at_least` enforces.
 fn parse_semver(version: &str) -> Option<(u64, u64, u64, bool)> {
     let trimmed = version.trim().trim_start_matches('v').trim_start_matches('V');
-    // Split off build metadata first; it is ignored for precedence.
-    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    // Split off build metadata; it is ignored for precedence but must be valid
+    // semver ("+build.5" ok; "+" or "+build+extra" are malformed).
+    let (without_build, build) = match trimmed.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (trimmed, None),
+    };
+    if let Some(b) = build {
+        let valid = !b.is_empty()
+            && b.split('.')
+                .all(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        if !valid {
+            return None;
+        }
+    }
     let (core, prerelease) = match without_build.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (without_build, None),
@@ -5972,6 +5984,10 @@ mod tests {
         assert_eq!(parse_semver("3.2.2-"), None);
         // Invalid identifier characters in the pre-release.
         assert_eq!(parse_semver("3.2.2-al_pha"), None);
+        // Malformed build metadata must not parse as the bare triple either.
+        assert_eq!(parse_semver("3.2.2+"), None);
+        assert_eq!(parse_semver("3.2.2+build+extra"), None);
+        assert_eq!(parse_semver("3.2.2+bu_ild"), None);
     }
 
     #[test]
@@ -6022,6 +6038,7 @@ mod tests {
         // both must fail closed, never pass as 3.2.2.
         for version in [
             "3.2.1", "3.1.0", "2.0.0", "3.2", "3.2.2-alpha.1", "3.2.2-beta", "3.2.2-",
+            "3.2.2+", "3.2.2+build+extra",
         ] {
             let init = make_initialize_response(Some(version));
             let result = check_vibe_acp_version_floor("vibe-acp", &init);

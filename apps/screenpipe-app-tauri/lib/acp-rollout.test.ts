@@ -132,6 +132,21 @@ describe("ACP rollout", () => {
     expect(filterAcpPresets(presets, false)).toEqual([presets[0]]);
     expect(filterAcpPresets(presets, true)).toEqual(presets);
   });
+
+  // The dev bypass is VISIBILITY-only: it may reveal the ACP tile in a dev
+  // build, but it must never change preset enforcement — an acp preset is
+  // still filtered out when the rollout is off, so the bypass cannot become
+  // an entitlement bypass.
+  it("dev bypass reveals the tile but never changes preset enforcement", () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    expect(isAcpRolloutEnabled(false)).toBe(true); // visibility: on
+
+    const presets = [
+      { id: "hosted", provider: "screenpipe-cloud" },
+      { id: "vibe-acp", provider: "acp" },
+    ];
+    expect(filterAcpPresets(presets, false)).toEqual([presets[0]]); // enforcement: unchanged
+  });
 });
 
 /**
