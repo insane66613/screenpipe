@@ -147,6 +147,30 @@ describe("ACP rollout", () => {
     ];
     expect(filterAcpPresets(presets, false)).toEqual([presets[0]]); // enforcement: unchanged
   });
+
+  // Caller-level regression mirroring ai-presets.tsx:286-307, which wires
+  // `const acpEnabled = useAcpRolloutEnabled()` into
+  // `filterAcpPresets(policyVisiblePresets, acpEnabled)`. With the dev bypass
+  // on, visibility and filtering both follow the bypass (dev-only); in a
+  // release build (bypass off) an unresolved flag fails closed and ACP
+  // presets are filtered out. Billing/entitlement for actually using an ACP
+  // preset is a separate decision and must never read this visibility flag.
+  it("caller wiring: filtering follows the rollout gate and fails closed in release", () => {
+    const presets = [
+      { id: "hosted", provider: "screenpipe-cloud" },
+      { id: "vibe-acp", provider: "acp" },
+    ];
+
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    const acpEnabledDev = isAcpRolloutEnabled(false);
+    expect(acpEnabledDev).toBe(true);
+    expect(filterAcpPresets(presets, acpEnabledDev)).toEqual(presets);
+
+    vi.stubEnv("TAURI_ENV_DEBUG", "false");
+    const acpEnabledRelease = isAcpRolloutEnabled(false);
+    expect(acpEnabledRelease).toBe(false);
+    expect(filterAcpPresets(presets, acpEnabledRelease)).toEqual([presets[0]]);
+  });
 });
 
 /**
