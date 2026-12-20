@@ -79,5 +79,15 @@
     "login": { "args": ["login"] },
     "installUrl": "https://www.kimi.com/code",
     "disabled": true
+  },
+  {
+    "id": "vibe-acp",
+    "name": "Mistral Vibe",
+    "imageSrc": "/images/acp/mistral-vibe.svg",
+    "presetName": "mistral vibe",
+    "description": "Use your locally installed Mistral Vibe (vibe-acp). Check your Mistral account for usage and limits.",
+    "launch": { "kind": "binary", "command": "vibe-acp", "args": [] },
+    "installUrl": "https://docs.mistral.ai/vibe",
+    "flag": "acp_agent_vibe"
   }
 ]

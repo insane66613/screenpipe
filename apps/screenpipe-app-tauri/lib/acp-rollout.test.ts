@@ -156,10 +156,12 @@ describe("per-agent ACP rollout", () => {
     expect(withoutFlags).not.toContain("cursor");
     expect(withoutFlags).not.toContain("github-copilot-cli");
     expect(withoutFlags).not.toContain("custom");
+    expect(withoutFlags).not.toContain("vibe-acp");
 
     expect(ids(["acp_agent_cursor"])).toContain("cursor");
     expect(ids(["acp_agent_github_copilot"])).toContain("github-copilot-cli");
     expect(ids(["acp_agent_custom"])).toContain("custom");
+    expect(ids(["acp_agent_vibe"])).toContain("vibe-acp");
   });
 
   it("turns one agent on without turning the others on", () => {
@@ -167,6 +169,13 @@ describe("per-agent ACP rollout", () => {
     expect(onlyCursor).toContain("cursor");
     expect(onlyCursor).not.toContain("github-copilot-cli");
     expect(onlyCursor).not.toContain("custom");
+    expect(onlyCursor).not.toContain("vibe-acp");
+
+    const onlyVibe = ids(["acp_agent_vibe"]);
+    expect(onlyVibe).toContain("vibe-acp");
+    expect(onlyVibe).not.toContain("cursor");
+    expect(onlyVibe).not.toContain("github-copilot-cli");
+    expect(onlyVibe).not.toContain("custom");
   });
 
   it("keeps showing the agent a user already picked when its flag is off", () => {
@@ -174,6 +183,10 @@ describe("per-agent ACP rollout", () => {
     // so the grid would just show no selected tile.
     expect(ids([], "cursor")).toContain("cursor");
     expect(ids([], "cursor")).not.toContain("github-copilot-cli");
+    // An already-saved vibe-acp preset stays selectable when the flag is off.
+    expect(ids([], "vibe-acp")).toContain("vibe-acp");
+    expect(ids(null, "vibe-acp")).toContain("vibe-acp");
+    expect(ids([], "vibe-acp")).not.toContain("cursor");
   });
 
   it("still hides agents disabled in the catalog, flags or not", () => {

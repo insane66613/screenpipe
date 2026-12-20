@@ -90,6 +90,7 @@ export const PRIMARY_ACP_ADAPTER_ORDER = [
   "cursor",
   "github-copilot-cli",
   "pi-acp",
+  "vibe-acp",
 ] as const;
 
 /** Keep the normal agent choices consistent across Settings and Rewind. */

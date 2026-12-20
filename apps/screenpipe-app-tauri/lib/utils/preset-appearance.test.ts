@@ -19,6 +19,15 @@ describe("acpAdapterInfo", () => {
     expect(acpAdapterInfo("claude-acp").imageSrc).toBe("/images/claude-ai.svg");
   });
 
+  it("resolves the vibe-acp adapter with its icon and preset name", () => {
+    const vibe = acpAdapterInfo("vibe-acp");
+    expect(vibe.id).toBe("vibe-acp");
+    expect(vibe.name).toBe("Mistral Vibe");
+    expect(vibe.imageSrc).toBe("/images/acp/mistral-vibe.svg");
+    expect(vibe.presetName).toBe("mistral vibe");
+    expect(vibe.flag).toBe("acp_agent_vibe");
+  });
+
   it("falls back to the generic custom adapter for unknown or missing ids", () => {
     expect(acpAdapterInfo("some-random-agent").id).toBe("custom");
     expect(acpAdapterInfo(undefined).id).toBe("custom");
@@ -37,6 +46,7 @@ describe("presetImageSrc", () => {
   it("uses the agent icon for acp presets", () => {
     expect(presetImageSrc("acp", "opencode")).toBe("/images/opencode.svg");
     expect(presetImageSrc("acp", "cursor")).toBe("/images/cursor.png");
+    expect(presetImageSrc("acp", "vibe-acp")).toBe("/images/acp/mistral-vibe.svg");
   });
 
   it("uses the generic icon for custom acp agents", () => {

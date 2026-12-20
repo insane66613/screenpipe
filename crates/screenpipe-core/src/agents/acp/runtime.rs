@@ -2913,6 +2913,82 @@ fn acp_invalid_params(message: impl Into<String>) -> Error {
     Error::invalid_params().data(json!(message.into()))
 }
 
+/// Minimum mistral-vibe (vibe-acp) version that correctly routes MCP servers
+/// passed via mcpServers at session/new. Earlier versions intercepted
+/// client-provided tools through Vibe's native tool path (issue #1771),
+/// fixed in 3.2.2.
+const VIBE_ACP_AGENT_ID: &str = "vibe-acp";
+const MINIMUM_VIBE_ACP_VERSION: (u64, u64, u64) = (3, 2, 2);
+
+/// Parse a semantic version string like "3.2.2" or "v3.2.2" into (major, minor, patch).
+/// Returns None for malformed input. Pre-release/build metadata is ignored for
+/// comparison purposes — a "3.2.2-beta" still satisfies a ">= 3.2.2" floor only
+/// if the numeric triple meets it, which is the conservative reading for a
+/// minimum-version gate.
+fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim().trim_start_matches('v').trim_start_matches('V');
+    // Strip pre-release/build metadata: "3.2.2-alpha.1+build" -> "3.2.2"
+    let core = trimmed
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(trimmed);
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let major = parts[0].parse::<u64>().ok()?;
+    let minor = parts[1].parse::<u64>().ok()?;
+    let patch = if parts.len() == 3 {
+        parts[2].parse::<u64>().ok()?
+    } else {
+        0
+    };
+    Some((major, minor, patch))
+}
+
+/// Semantic version comparison: returns true if `version` >= `minimum`.
+fn semver_at_least(version: (u64, u64, u64), minimum: (u64, u64, u64)) -> bool {
+    version >= minimum
+}
+
+/// Enforce the minimum vibe-acp version floor after the ACP `initialize`
+/// handshake but before any session/new or session/resume is sent.
+///
+/// vibe-acp < 3.2.2 intercepts client-provided MCP tools through its native
+/// tool path instead of routing them via mcpServers (mistral-vibe issue #1771),
+/// which silently breaks every screenpipe tool call. Fail closed: a missing,
+/// malformed, or too-old version rejects the launch with an actionable upgrade
+/// error. The caller's supervised cleanup (kill+reap) handles process teardown.
+fn check_vibe_acp_version_floor(agent_id: &str, init: &InitializeResponse) -> Result<(), Error> {
+    if agent_id != VIBE_ACP_AGENT_ID {
+        return Ok(());
+    }
+    let reported = init
+        .agent_info
+        .as_ref()
+        .map(|info| info.version.as_str())
+        .unwrap_or("");
+    let Some(parsed) = parse_semver(reported) else {
+        return Err(acp_invalid_params(format!(
+            "Mistral Vibe (vibe-acp) did not report a valid version at initialize (got {:?}). \
+             Upgrade to vibe-acp >= 3.2.2 (uv tool install --upgrade mistral-vibe) and retry.",
+            reported
+        )));
+    };
+    if !semver_at_least(parsed, MINIMUM_VIBE_ACP_VERSION) {
+        let minimum = format!(
+            "{}.{}.{}",
+            MINIMUM_VIBE_ACP_VERSION.0, MINIMUM_VIBE_ACP_VERSION.1, MINIMUM_VIBE_ACP_VERSION.2
+        );
+        return Err(acp_invalid_params(format!(
+            "Mistral Vibe (vibe-acp) {} is too old; version >= {} is required for MCP tool \
+             routing. Upgrade with: uv tool install --upgrade mistral-vibe",
+            reported, minimum
+        )));
+    }
+    Ok(())
+}
+
 fn spawn_output_reader(
     mut reader: impl Read + Send + 'static,
     output: Arc<Mutex<OutputBuffer>>,
@@ -4528,6 +4604,10 @@ async fn run_protocol(
                     init.protocol_version
                 )));
             }
+            // Version floor: vibe-acp < 3.2.2 misroutes client-provided MCP
+            // tools (mistral-vibe#1771). Reject before any session/new|resume
+            // is sent; the supervised cleanup kills+reaps the process tree.
+            check_vibe_acp_version_floor(&config.agent_id, &init)?;
             // Log the agent's advertised capabilities (esp. MCP transports) so we
             // can see, per agent/version, whether it will honor the stdio MCP
             // servers we pass. stdio is the ACP baseline (never advertised); some
@@ -5747,6 +5827,26 @@ mod tests {
 
     #[test]
     fn agents_resolve_from_the_catalog() {
+        // The ENTIRE agents.json must still parse and every pre-existing entry
+        // must survive — a malformed entry would silently empty the catalog.
+        let catalog = agent_catalog();
+        let ids: Vec<&str> = catalog.iter().map(|a| a.id.as_str()).collect();
+        for expected in [
+            "pi-acp",
+            "codex-acp",
+            "claude-acp",
+            "opencode",
+            "cursor",
+            "github-copilot-cli",
+            "kimi",
+            "vibe-acp",
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "catalog missing pre-existing entry '{expected}'; got {ids:?}"
+            );
+        }
+
         // npx agents run via the bundled bun with a pinned package from the
         // static catalog (version lives in agents.json, not hardcoded here).
         let (cmd, codex) = builtin_agent("codex-acp", "/bun").expect("codex");
@@ -5760,6 +5860,20 @@ mod tests {
         let (cmd, opencode) = builtin_agent("opencode", "/bun").expect("opencode");
         assert_eq!(cmd, "opencode");
         assert_eq!(opencode, vec!["acp".to_string()]);
+
+        // vibe-acp is a binary agent with no args and no login field.
+        let (cmd, vibe_args) = builtin_agent("vibe-acp", "/bun").expect("vibe-acp");
+        assert_eq!(cmd, "vibe-acp");
+        assert!(vibe_args.is_empty());
+        let vibe = catalog.iter().find(|a| a.id == "vibe-acp").expect("vibe-acp in catalog");
+        assert!(vibe.login.is_none(), "vibe-acp must NOT have a login field");
+        assert!(vibe.installer.is_none(), "vibe-acp must NOT have an installer field");
+        assert!(!vibe.http_mcp, "vibe-acp must NOT set httpMcp");
+        assert!(vibe.cloud_routing.is_none(), "vibe-acp must NOT set cloudRouting");
+        assert_eq!(
+            vibe.install_url.as_deref(),
+            Some("https://docs.mistral.ai/vibe")
+        );
 
         // Unknown ids don't resolve.
         assert!(builtin_agent("not-a-real-agent", "/bun").is_none());
@@ -5781,6 +5895,17 @@ mod tests {
         assert_eq!(install_url.as_deref(), Some("https://opencode.ai"));
         assert!(!can_install);
 
+        // vibe-acp is a binary agent: gated on the CLI being on PATH, with its
+        // install URL surfaced, and no automatic installer.
+        let (requires, _, command, install_url, can_install) = agent_install_status("vibe-acp");
+        assert!(requires);
+        assert_eq!(command.as_deref(), Some("vibe-acp"));
+        assert_eq!(
+            install_url.as_deref(),
+            Some("https://docs.mistral.ai/vibe")
+        );
+        assert!(!can_install);
+
         // Cursor opts into the in-app installer on platforms that can execute
         // its official bash installer. Native Windows keeps the website flow.
         let (requires, _, command, _, can_install) = agent_install_status("cursor");
@@ -5793,6 +5918,113 @@ mod tests {
         assert!(!requires);
         assert!(installed);
         assert!(!can_install);
+    }
+
+    #[test]
+    fn vibe_acp_version_floor_parses_semver() {
+        assert_eq!(parse_semver("3.2.2"), Some((3, 2, 2)));
+        assert_eq!(parse_semver("v3.2.2"), Some((3, 2, 2)));
+        assert_eq!(parse_semver("V3.2.2"), Some((3, 2, 2)));
+        assert_eq!(parse_semver("3.2"), Some((3, 2, 0)));
+        assert_eq!(parse_semver("3.2.2-alpha.1"), Some((3, 2, 2)));
+        assert_eq!(parse_semver("3.2.2+build.5"), Some((3, 2, 2)));
+        assert_eq!(parse_semver("  3.2.2  "), Some((3, 2, 2)));
+        assert_eq!(parse_semver("3.2.10"), Some((3, 2, 10)));
+
+        // Malformed inputs.
+        assert_eq!(parse_semver(""), None);
+        assert_eq!(parse_semver("abc"), None);
+        assert_eq!(parse_semver("3.x.2"), None);
+        assert_eq!(parse_semver("3.2.2.1"), None);
+        assert_eq!(parse_semver("3"), None);
+    }
+
+    #[test]
+    fn vibe_acp_version_floor_comparison() {
+        // 3.2.1 < 3.2.2 → reject
+        assert!(!semver_at_least((3, 2, 1), MINIMUM_VIBE_ACP_VERSION));
+        // 3.2.2 >= 3.2.2 → accept
+        assert!(semver_at_least((3, 2, 2), MINIMUM_VIBE_ACP_VERSION));
+        // 3.2.10 >= 3.2.2 → accept (semantic, not string compare: "10" > "2")
+        assert!(semver_at_least((3, 2, 10), MINIMUM_VIBE_ACP_VERSION));
+        // 3.3.0 >= 3.2.2 → accept
+        assert!(semver_at_least((3, 3, 0), MINIMUM_VIBE_ACP_VERSION));
+        // 4.0.0 >= 3.2.2 → accept
+        assert!(semver_at_least((4, 0, 0), MINIMUM_VIBE_ACP_VERSION));
+        // 2.9.9 < 3.2.2 → reject
+        assert!(!semver_at_least((2, 9, 9), MINIMUM_VIBE_ACP_VERSION));
+        // 3.1.9 < 3.2.2 → reject
+        assert!(!semver_at_least((3, 1, 9), MINIMUM_VIBE_ACP_VERSION));
+    }
+
+    fn make_initialize_response(version: Option<&str>) -> InitializeResponse {
+        let mut response = InitializeResponse::new(ProtocolVersion::V1);
+        if let Some(v) = version {
+            response.agent_info = Some(Implementation::new("vibe-acp", v));
+        }
+        response
+    }
+
+    #[test]
+    fn vibe_acp_version_floor_accepts_3_2_2_and_above() {
+        for version in ["3.2.2", "3.2.10", "3.3.0", "4.0.0", "v3.2.2"] {
+            let init = make_initialize_response(Some(version));
+            assert!(
+                check_vibe_acp_version_floor("vibe-acp", &init).is_ok(),
+                "version {version} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn vibe_acp_version_floor_rejects_below_3_2_2() {
+        for version in ["3.2.1", "3.1.0", "2.0.0", "3.2"] {
+            let init = make_initialize_response(Some(version));
+            let result = check_vibe_acp_version_floor("vibe-acp", &init);
+            assert!(
+                result.is_err(),
+                "version {version} should be rejected (below 3.2.2 floor)"
+            );
+            let error_msg = format!("{:?}", result.unwrap_err());
+            assert!(
+                error_msg.contains("uv tool install"),
+                "rejection for {version} must include upgrade instructions, got: {error_msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn vibe_acp_version_floor_fails_closed_on_missing_or_malformed_version() {
+        // Missing agent_info entirely.
+        let init = make_initialize_response(None);
+        assert!(check_vibe_acp_version_floor("vibe-acp", &init).is_err());
+
+        // Malformed version strings.
+        for version in ["", "abc", "latest", "3.x.2"] {
+            let init = make_initialize_response(Some(version));
+            let result = check_vibe_acp_version_floor("vibe-acp", &init);
+            assert!(
+                result.is_err(),
+                "malformed version {version:?} should fail closed"
+            );
+            let error_msg = format!("{:?}", result.unwrap_err());
+            assert!(
+                error_msg.contains("uv tool install") || error_msg.contains("3.2.2"),
+                "rejection for {version:?} must be actionable, got: {error_msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn vibe_acp_version_floor_skips_non_vibe_agents() {
+        // The floor only applies to vibe-acp; other agents pass through.
+        let init = make_initialize_response(Some("0.0.1"));
+        assert!(check_vibe_acp_version_floor("codex-acp", &init).is_ok());
+        assert!(check_vibe_acp_version_floor("cursor", &init).is_ok());
+        assert!(check_vibe_acp_version_floor("pi-acp", &init).is_ok());
+        // Even with no version at all, non-vibe agents are unaffected.
+        let init_no_version = make_initialize_response(None);
+        assert!(check_vibe_acp_version_floor("codex-acp", &init_no_version).is_ok());
     }
 
     #[test]
