@@ -8,15 +8,32 @@ use super::*;
 const WAL_BACKLOG_WARNING_PAGES: i32 = 40_000;
 
 /// Pending WAL pages beyond which maintenance escalates from PASSIVE to a
-/// TRUNCATE checkpoint. ~400MB at 4KiB pages; PASSIVE alone can defer forever
+/// RESTART checkpoint. ~400MB at 4KiB pages; PASSIVE alone can defer forever
 /// while long-lived reader snapshots exist, letting the WAL grow unbounded
 /// (observed: 228k pending pages, ~70s `quick_check` stalls, and write-lock
 /// contention that wedged frame persistence).
-const WAL_TRUNCATE_THRESHOLD_PAGES: i32 = 100_000;
+///
+/// RESTART, never TRUNCATE: truncating the live WAL file while readers hold
+/// open snapshots caused short reads (upstream #5387 removed exactly that).
+/// RESTART checkpoints every frame and restarts the WAL without shrinking
+/// the file under readers, and it runs on a dedicated connection outside the
+/// write coordinator so capture writes never queue behind it.
+const WAL_RESTART_THRESHOLD_PAGES: i32 = 100_000;
 
-/// Escalate to a TRUNCATE checkpoint after this much continuous backlog even
+/// Escalate to a RESTART checkpoint after this much continuous backlog even
 /// below the page threshold (30 minutes).
-const WAL_TRUNCATE_BACKLOG_SECS: u64 = 30 * 60;
+const WAL_RESTART_BACKLOG_SECS: u64 = 30 * 60;
+
+/// Cap on the backoff between RESTART attempts, in maintenance ticks (60s
+/// each, so at most ~16 minutes). Each incomplete attempt doubles the wait so
+/// a permanently pinned reader cannot keep maintenance hammering the WAL.
+const WAL_RESTART_MAX_BACKOFF_TICKS: u32 = 16;
+
+/// Next backoff level after an incomplete RESTART attempt: double plus one,
+/// capped. Pure so the escalation policy is unit-testable.
+fn next_restart_backoff_ticks(current: u32) -> u32 {
+    (current * 2 + 1).min(WAL_RESTART_MAX_BACKOFF_TICKS)
+}
 
 fn report_wal_checkpoint(
     busy: i32,
@@ -69,38 +86,30 @@ async fn run_guarded_routine_wal_checkpoint(
     run_routine_wal_checkpoint(pool).await.map(Some)
 }
 
-/// TRUNCATE checkpoint with a bounded wait for readers. The caller holds the
-/// process-wide writer coordinator, so capture writes are already serialized
-/// behind this; the busy_timeout bound only limits how long we wait for
-/// reader snapshots before giving up (busy=1) and retrying on a later tick.
-async fn run_truncate_wal_checkpoint(pool: &SqlitePool) -> Result<(i32, i32, i32), sqlx::Error> {
+/// RESTART checkpoint on a dedicated maintenance connection. Unlike PASSIVE,
+/// RESTART waits for reader snapshots to drain before restarting the WAL, so
+/// it must never run while holding the process-wide write coordinator and
+/// must not borrow a pooled connection (a busy wait would pin pool capacity
+/// and delay capture writes). The connection inherits the standard 5s
+/// busy_timeout from the pool connect options; that bound only limits how
+/// long maintenance itself waits before backing off — capture writes are
+/// never queued behind it.
+async fn run_restart_wal_checkpoint(pool: &SqlitePool) -> Result<(i32, i32, i32), sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    // 10s: long enough for short read snapshots to drain while the caller holds
-    // the process-wide writer coordinator, short enough that capture writes
-    // resume quickly when a reader holds on (busy=1, retry next tick).
-    sqlx::query("PRAGMA busy_timeout = 10000")
-        .execute(&mut *conn)
-        .await?;
-    let result = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+    let row = sqlx::query("PRAGMA wal_checkpoint(RESTART)")
         .fetch_one(&mut *conn)
-        .await;
-    // Restore the pool default. Kept in sync with `SQLITE_BUSY_TIMEOUT` by the
-    // const assertion in setup.rs.
-    sqlx::query("PRAGMA busy_timeout = 5000")
-        .execute(&mut *conn)
         .await?;
-    let row = result?;
     Ok((row.get(0), row.get(1), row.get(2)))
 }
 
-async fn run_guarded_truncate_wal_checkpoint(
+async fn run_guarded_restart_wal_checkpoint(
     pool: &SqlitePool,
     health: &crate::write_queue::WriteQueueHealth,
 ) -> Result<Option<(i32, i32, i32)>, sqlx::Error> {
     if health.is_hard_faulted() {
         return Ok(None);
     }
-    run_truncate_wal_checkpoint(pool).await.map(Some)
+    run_restart_wal_checkpoint(pool).await.map(Some)
 }
 
 impl DatabaseManager {
@@ -1583,6 +1592,14 @@ impl DatabaseManager {
     /// finish; backlog alone must not interrupt capture.
     pub fn start_wal_maintenance(&self) {
         let pool = self.write_pool.clone();
+        // Dedicated single connection for RESTART escalations. A RESTART
+        // checkpoint waits for reader snapshots to drain, so it must never
+        // hold the process-wide write coordinator or pin a pooled connection
+        // (either would delay capture writes). It inherits the standard
+        // busy_timeout from the write pool's connect options.
+        let restart_pool = crate::storage::bulk::pool_options(self.storage.clone(), false)
+            .max_connections(1)
+            .connect_lazy_with((*self.write_pool.connect_options()).clone());
         let diagnostics_root = self.planner_diagnostics_root();
         let shutdown = self.close_token.clone();
         let write_queue_health = self.write_queue_health.clone();
@@ -1594,6 +1611,10 @@ impl DatabaseManager {
             const INTERVAL: Duration = Duration::from_secs(60);
             let mut interval = tokio::time::interval(INTERVAL);
             let mut backlog_since = None;
+            // RESTART escalation backoff: ticks to wait between attempts after
+            // an incomplete checkpoint, and ticks elapsed since the last one.
+            let mut restart_backoff_ticks: u32 = 0;
+            let mut ticks_since_restart: u32 = 0;
             let mut next_planner_run = tokio::time::Instant::now();
             // `interval()` yields its first tick immediately. Startup has just
             // run a serialized checkpoint, so consume that tick and wait a
@@ -1628,54 +1649,14 @@ impl DatabaseManager {
                         return;
                     }
                 };
-                match run_guarded_routine_wal_checkpoint(&pool, &write_queue_health).await {
+                let passive = run_guarded_routine_wal_checkpoint(&pool, &write_queue_health).await;
+                let mut passive_result = None;
+                match passive {
                     Ok(Some((busy, log_pages, checkpointed))) => {
                         // Backlog is deferred checkpoint work, not a failed
                         // capture writer. Keep recording and retry PASSIVE.
                         report_wal_checkpoint(busy, log_pages, checkpointed, &mut backlog_since);
-                        // PASSIVE can defer indefinitely while reader snapshots
-                        // exist, letting the WAL grow unbounded. Escalate to a
-                        // TRUNCATE checkpoint (bounded reader wait) once the
-                        // backlog is large or has persisted too long, so the WAL
-                        // file cannot wedge quick_check and write-lock budgets.
-                        let pending_pages = log_pages.saturating_sub(checkpointed);
-                        let backlog_secs = backlog_since
-                            .as_ref()
-                            .map(|t| t.elapsed().as_secs())
-                            .unwrap_or(0);
-                        if pending_pages > WAL_TRUNCATE_THRESHOLD_PAGES
-                            || backlog_secs > WAL_TRUNCATE_BACKLOG_SECS
-                        {
-                            match run_guarded_truncate_wal_checkpoint(&pool, &write_queue_health).await
-                            {
-                                Ok(Some((busy, log_pages, checkpointed))) => {
-                                    let pending = log_pages.saturating_sub(checkpointed);
-                                    if busy == 1 || pending > 0 {
-                                        warn!(
-                                            busy,
-                                            log_pages,
-                                            checkpointed,
-                                            pending,
-                                            "wal maintenance: TRUNCATE checkpoint incomplete; readers still hold snapshots, will retry next tick"
-                                        );
-                                    } else {
-                                        info!(
-                                            log_pages,
-                                            checkpointed,
-                                            "wal maintenance: WAL truncated, backlog cleared"
-                                        );
-                                    }
-                                    backlog_since = None;
-                                }
-                                Ok(None) => {
-                                    error!(
-                                        "wal maintenance: truncate checkpoint blocked after SQLite hard fault; stopping maintenance for this database generation"
-                                    );
-                                    return;
-                                }
-                                Err(e) => warn!("wal truncate checkpoint failed: {}", e),
-                            }
-                        }
+                        passive_result = Some((log_pages, checkpointed));
                     }
                     Ok(None) => {
                         error!(
@@ -1687,6 +1668,71 @@ impl DatabaseManager {
                 }
 
                 drop(_write_guard);
+
+                // PASSIVE can defer indefinitely while reader snapshots exist,
+                // letting the WAL grow unbounded. Escalate a large or
+                // long-persisting backlog to a RESTART checkpoint — on the
+                // dedicated maintenance connection and OUTSIDE the write
+                // coordinator, so a checkpoint that waits for readers never
+                // queues capture writes behind it. RESTART (not TRUNCATE):
+                // truncating the live WAL under open readers caused short
+                // reads (upstream #5387). Incomplete attempts back off
+                // exponentially (capped) so a pinned reader cannot keep
+                // maintenance hammering the WAL.
+                if let Some((log_pages, checkpointed)) = passive_result {
+                    let pending_pages = log_pages.saturating_sub(checkpointed);
+                    let backlog_secs = backlog_since
+                        .as_ref()
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0);
+                    ticks_since_restart = ticks_since_restart.saturating_add(1);
+                    if pending_pages == 0 {
+                        restart_backoff_ticks = 0;
+                    } else if (pending_pages > WAL_RESTART_THRESHOLD_PAGES
+                        || backlog_secs > WAL_RESTART_BACKLOG_SECS)
+                        && ticks_since_restart > restart_backoff_ticks
+                    {
+                        ticks_since_restart = 0;
+                        match run_guarded_restart_wal_checkpoint(&restart_pool, &write_queue_health)
+                            .await
+                        {
+                            Ok(Some((busy, log_pages, checkpointed))) => {
+                                let pending = log_pages.saturating_sub(checkpointed);
+                                if busy == 1 || pending > 0 {
+                                    restart_backoff_ticks =
+                                        next_restart_backoff_ticks(restart_backoff_ticks);
+                                    warn!(
+                                        busy,
+                                        log_pages,
+                                        checkpointed,
+                                        pending,
+                                        backoff_ticks = restart_backoff_ticks,
+                                        "wal maintenance: RESTART checkpoint incomplete; readers still hold snapshots, backing off"
+                                    );
+                                } else {
+                                    restart_backoff_ticks = 0;
+                                    backlog_since = None;
+                                    info!(
+                                        log_pages,
+                                        checkpointed,
+                                        "wal maintenance: WAL restarted, backlog cleared"
+                                    );
+                                }
+                            }
+                            Ok(None) => {
+                                error!(
+                                    "wal maintenance: restart checkpoint blocked after SQLite hard fault; stopping maintenance for this database generation"
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                restart_backoff_ticks =
+                                    next_restart_backoff_ticks(restart_backoff_ticks);
+                                warn!("wal restart checkpoint failed: {}", e);
+                            }
+                        }
+                    }
+                }
                 // Repair existing histories on the first background tick;
                 // check hourly thereafter, retrying deferred work next tick.
                 if tokio::time::Instant::now() >= next_planner_run {
@@ -1879,7 +1925,11 @@ impl DatabaseManager {
 
 #[cfg(test)]
 mod wal_maintenance_tests {
-    use super::{run_guarded_routine_wal_checkpoint, run_routine_wal_checkpoint, DatabaseManager};
+    use super::{
+        next_restart_backoff_ticks, run_guarded_restart_wal_checkpoint,
+        run_guarded_routine_wal_checkpoint, run_restart_wal_checkpoint,
+        run_routine_wal_checkpoint, DatabaseManager, WAL_RESTART_MAX_BACKOFF_TICKS,
+    };
     use screenpipe_config::{DbConfig, DeviceTier};
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use sqlx::Row;
@@ -2406,6 +2456,206 @@ mod wal_maintenance_tests {
             .expect("integrity check")
             .get(0);
         assert_eq!(integrity, "ok");
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn restart_backoff_grows_exponentially_and_caps() {
+        // 0 -> 1 -> 3 -> 7 -> 15 -> capped at WAL_RESTART_MAX_BACKOFF_TICKS.
+        let mut backoff = 0u32;
+        let mut seen = vec![backoff];
+        for _ in 0..8 {
+            backoff = next_restart_backoff_ticks(backoff);
+            seen.push(backoff);
+        }
+        assert_eq!(&seen[..5], &[0, 1, 3, 7, 15]);
+        assert!(seen[5..].iter().all(|&b| b == WAL_RESTART_MAX_BACKOFF_TICKS));
+        assert!(WAL_RESTART_MAX_BACKOFF_TICKS > 0);
+    }
+
+    #[tokio::test]
+    async fn restart_checkpoint_completes_without_truncating_the_wal_file() {
+        // Regression guard for upstream #5387: the escalation checkpoint must
+        // restart the WAL (stop its growth) WITHOUT physically truncating the
+        // file under open connections — TRUNCATE caused short reads there.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("db.sqlite");
+        let wal_path = dir.path().join("db.sqlite-wal");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .pragma("wal_autocheckpoint", "0");
+        let pool = SqlitePoolOptions::new()
+            .min_connections(2)
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .expect("open WAL database");
+
+        sqlx::query("CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .expect("create table");
+        for id in 0..128 {
+            sqlx::query("INSERT INTO events (body) VALUES (?1)")
+                .bind(format!("event-{id}-{}", "x".repeat(1024)))
+                .execute(&pool)
+                .await
+                .expect("insert event");
+        }
+        let wal_size_before = std::fs::metadata(&wal_path)
+            .expect("WAL exists before checkpoint")
+            .len();
+        assert!(wal_size_before > 0, "test must create a non-empty WAL");
+
+        let (busy, log_pages, checkpointed) = run_restart_wal_checkpoint(&pool)
+            .await
+            .expect("restart checkpoint");
+        assert_eq!(busy, 0, "no readers hold snapshots; RESTART must complete");
+        assert!(log_pages > 0, "checkpoint must observe WAL frames");
+        assert_eq!(checkpointed, log_pages, "all frames should checkpoint");
+
+        let wal_size_after = std::fs::metadata(&wal_path)
+            .expect("WAL remains allocated after RESTART")
+            .len();
+        assert_eq!(
+            wal_size_after, wal_size_before,
+            "RESTART must not physically truncate the live WAL file"
+        );
+
+        // The WAL was restarted: new frames reuse it from the start instead of
+        // growing the file, and the database stays consistent.
+        sqlx::query("INSERT INTO events (body) VALUES ('after-restart')")
+            .execute(&pool)
+            .await
+            .expect("write after restart");
+        let integrity: String = sqlx::query("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await
+            .expect("integrity check")
+            .get(0);
+        assert_eq!(integrity, "ok");
+
+        pool.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn restart_checkpoint_with_pinned_reader_backs_off_without_blocking_writes() {
+        // A reader snapshot pins the WAL; RESTART cannot complete (busy) and
+        // must back off — but capture writes on other connections must keep
+        // succeeding promptly because the checkpoint runs on a dedicated
+        // connection outside the write coordinator.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("db.sqlite");
+        let wal_path = dir.path().join("db.sqlite-wal");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .pragma("wal_autocheckpoint", "0")
+            // Short bound so the test does not wait out the production 5s.
+            .busy_timeout(Duration::from_millis(300));
+        let pool = SqlitePoolOptions::new()
+            .min_connections(2)
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .expect("open WAL database");
+
+        sqlx::query("CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .expect("create table");
+        sqlx::query("INSERT INTO events (body) VALUES (?1)")
+            .bind("x".repeat(16 * 1024))
+            .execute(&pool)
+            .await
+            .expect("create WAL frames");
+        let wal_size_before = std::fs::metadata(&wal_path)
+            .expect("WAL exists before checkpoint")
+            .len();
+
+        // Pin a reader snapshot on its own connection.
+        let mut reader_tx = pool.begin().await.expect("begin pinned reader");
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&mut *reader_tx)
+            .await
+            .expect("establish reader snapshot");
+
+        let (busy, log_pages, checkpointed) = run_restart_wal_checkpoint(&pool)
+            .await
+            .expect("restart checkpoint returns a result even when incomplete");
+        assert!(
+            busy == 1 || log_pages.saturating_sub(checkpointed) > 0,
+            "pinned reader must make RESTART incomplete: busy={busy} log={log_pages} checkpointed={checkpointed}"
+        );
+
+        // Capture writes are not queued behind the waiting checkpoint.
+        let started = std::time::Instant::now();
+        sqlx::query("INSERT INTO events (body) VALUES ('concurrent-capture')")
+            .execute(&pool)
+            .await
+            .expect("concurrent write during incomplete RESTART");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "concurrent write blocked behind the RESTART checkpoint: {:?}",
+            started.elapsed()
+        );
+
+        let wal_size_after = std::fs::metadata(&wal_path)
+            .expect("WAL remains allocated")
+            .len();
+        assert!(
+            wal_size_after >= wal_size_before,
+            "incomplete RESTART must not truncate the WAL under the pinned reader"
+        );
+
+        reader_tx.rollback().await.expect("release reader snapshot");
+
+        // Once the reader drains, a later RESTART completes.
+        let (busy, log_pages, checkpointed) = run_restart_wal_checkpoint(&pool)
+            .await
+            .expect("restart checkpoint after reader drained");
+        assert_eq!(busy, 0, "RESTART completes once readers drain");
+        assert_eq!(checkpointed, log_pages);
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn hard_fault_latch_blocks_restart_checkpoint() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("db.sqlite");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .pragma("wal_autocheckpoint", "0");
+        let pool = SqlitePoolOptions::new()
+            .min_connections(1)
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .expect("open WAL database");
+        sqlx::query("CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .expect("create table");
+
+        let health = crate::write_queue::WriteQueueHealth::default();
+        let hard_fault = sqlx::Error::Protocol(
+            "error returned from database: (code: 522) disk I/O error".into(),
+        );
+        assert!(health.latch_hard_fault(&hard_fault));
+        let checkpoint = run_guarded_restart_wal_checkpoint(&pool, &health)
+            .await
+            .expect("guard evaluation");
+        assert_eq!(
+            checkpoint, None,
+            "RESTART checkpoint must be skipped after hard fault"
+        );
 
         pool.close().await;
     }
