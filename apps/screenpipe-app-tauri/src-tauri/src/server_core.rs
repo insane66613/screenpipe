@@ -814,7 +814,8 @@ impl ServerCore {
                 cloud_token_handle.clone(),
             )
             .with_api_url(ai_gateway_url)
-            .with_api_auth_key(config.api_auth_key.clone()),
+            .with_api_auth_key(config.api_auth_key.clone())
+            .with_local_api_port(config.port),
         );
         let mut agent_executors: std::collections::HashMap<
             String,

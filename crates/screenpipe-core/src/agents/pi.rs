@@ -744,7 +744,13 @@ pub struct PiExecutor {
     /// is also exported as a deprecated alias (one release) for old pipe.md
     /// files on disk. None = auth disabled.
     pub api_auth_key: Option<String>,
+    /// Local server port, forwarded to delegated ACP agents as
+    /// `SCREENPIPE_LOCAL_API_PORT` so their local API calls reach this server.
+    pub local_api_port: u16,
 }
+
+/// Default local API port when the caller does not configure one.
+pub const DEFAULT_LOCAL_API_PORT: u16 = 3030;
 
 impl PiExecutor {
     pub fn new(user_token: Option<String>) -> Self {
@@ -752,6 +758,7 @@ impl PiExecutor {
             user_token: Arc::new(ArcSwap::new(Arc::new(user_token))),
             api_url: SCREENPIPE_API_URL.to_string(),
             api_auth_key: None,
+            local_api_port: DEFAULT_LOCAL_API_PORT,
         }
     }
 
@@ -765,6 +772,7 @@ impl PiExecutor {
             user_token,
             api_url: SCREENPIPE_API_URL.to_string(),
             api_auth_key: None,
+            local_api_port: DEFAULT_LOCAL_API_PORT,
         }
     }
 
@@ -793,6 +801,13 @@ impl PiExecutor {
     /// `Authorization: Bearer ...` on localhost:3030 calls.
     pub fn with_api_auth_key(mut self, key: Option<String>) -> Self {
         self.api_auth_key = key.filter(|k| !k.is_empty());
+        self
+    }
+
+    /// Set the local server port used when this executor delegates a workflow
+    /// task to the ACP runtime (same value the app passes to AcpExecutor).
+    pub fn with_local_api_port(mut self, port: u16) -> Self {
+        self.local_api_port = port;
         self
     }
 
@@ -2322,6 +2337,122 @@ impl PiExecutor {
     }
 }
 
+/// When a workflow task's saved preset uses the ACP executor, return its agent
+/// config so the run can be delegated to the ACP runtime. A raw-Pi spawn must
+/// never see provider "acp": pi-coding-agent has no such provider in its model
+/// registry and fails with `Unknown provider "acp"`.
+fn acp_handoff_config(preset: &crate::pipes::ResolvedPreset) -> Option<&serde_json::Value> {
+    match preset.executor.as_deref() {
+        Some("acp") => preset.executor_config.as_ref(),
+        _ => None,
+    }
+}
+
+/// Delegate a workflow-task run to the desktop ACP runtime, preserving the caller's
+/// streaming channel and session wiring. Only reached after the workflow
+/// pipeline pre-steps (pending-input short-circuit, admission, save_state) ran.
+#[cfg(feature = "acp")]
+async fn run_acp_handoff(
+    pi: &PiExecutor,
+    prompt: &str,
+    model: &str,
+    working_dir: &Path,
+    shared_pid: Option<super::SharedPid>,
+    line_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    continue_session: bool,
+    thinking_level: Option<&str>,
+    pipe_system_prompt: Option<&str>,
+    mcp_server_allowlist: Option<&[String]>,
+    session_owner: Option<&str>,
+    executor_config: &serde_json::Value,
+) -> Result<AgentOutput> {
+    let acp = crate::agents::acp::AcpExecutor::with_shared_user_token(
+        pi.user_token.clone(),
+        pi.api_url.clone(),
+        pi.local_api_port,
+        pi.api_auth_key.clone(),
+    );
+    acp.run_streaming(
+        prompt,
+        model,
+        working_dir,
+        None,
+        None,
+        None,
+        shared_pid,
+        line_tx,
+        continue_session,
+        thinking_level,
+        pipe_system_prompt,
+        mcp_server_allowlist,
+        session_owner,
+        Some(executor_config),
+    )
+    .await
+}
+
+#[cfg(not(feature = "acp"))]
+async fn run_acp_handoff(
+    _pi: &PiExecutor,
+    _prompt: &str,
+    _model: &str,
+    _working_dir: &Path,
+    _shared_pid: Option<super::SharedPid>,
+    _line_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    _continue_session: bool,
+    _thinking_level: Option<&str>,
+    _pipe_system_prompt: Option<&str>,
+    _mcp_server_allowlist: Option<&[String]>,
+    _session_owner: Option<&str>,
+    _executor_config: &serde_json::Value,
+) -> Result<AgentOutput> {
+    Err(anyhow::anyhow!(
+        "This build has no ACP executor; re-select a non-agent AI preset for Workflows."
+    ))
+}
+
+#[cfg(test)]
+mod acp_handoff_tests {
+    use super::*;
+
+    fn preset(executor: Option<&str>, config: Option<serde_json::Value>) -> crate::pipes::ResolvedPreset {
+        crate::pipes::ResolvedPreset {
+            model: "vibe-acp".into(),
+            provider: Some("acp".into()),
+            url: None,
+            api_key: None,
+            prompt: None,
+            executor: executor.map(|e| e.to_string()),
+            executor_config: config,
+        }
+    }
+
+    #[test]
+    fn acp_executor_with_config_delegates() {
+        let p = preset(Some("acp"), Some(serde_json::json!({"id": "vibe-acp"})));
+        let cfg = acp_handoff_config(&p).expect("acp preset must delegate");
+        assert_eq!(cfg["id"], "vibe-acp");
+    }
+
+    #[test]
+    fn acp_executor_without_config_does_not_delegate() {
+        let p = preset(Some("acp"), None);
+        assert!(acp_handoff_config(&p).is_none());
+    }
+
+    #[test]
+    fn non_acp_executors_never_delegate() {
+        for executor in [None, Some("pi"), Some("cloud-agent")] {
+            let p = preset(executor, Some(serde_json::json!({"id": "vibe-acp"})));
+            assert!(acp_handoff_config(&p).is_none());
+        }
+        // Even a preset literally named acp without the executor marker stays on Pi.
+        let mut p = preset(None, None);
+        p.provider = Some("acp".into());
+        assert!(acp_handoff_config(&p).is_none());
+    }
+}
+
 #[async_trait::async_trait]
 impl AgentExecutor for PiExecutor {
     async fn run(
@@ -2374,6 +2505,29 @@ impl AgentExecutor for PiExecutor {
             .await?;
         }
         let workflow_save_state = crate::workflows::pipeline::save_state(working_dir).await?;
+        // A workflow's saved ACP preset runs through the ACP executor, never the
+        // raw Pi CLI (pi-coding-agent has no "acp" provider and would fail with
+        // `Unknown provider "acp"`). The pipeline pre-steps above already ran.
+        if let Some(config) = workflow_provider.as_ref().and_then(acp_handoff_config) {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let output = run_acp_handoff(
+                self,
+                prompt,
+                model,
+                working_dir,
+                shared_pid,
+                tx,
+                continue_session,
+                None,
+                None,
+                None,
+                None,
+                config,
+            )
+            .await;
+            while rx.recv().await.is_some() {}
+            return output;
+        }
         let resolved_provider = provider.unwrap_or("screenpipe").to_string();
 
         let (resolved_model, fell_back_from) = self
@@ -2552,6 +2706,26 @@ impl AgentExecutor for PiExecutor {
             .await?;
         }
         let workflow_save_state = crate::workflows::pipeline::save_state(working_dir).await?;
+        // A workflow's saved ACP preset runs through the ACP executor, never the
+        // raw Pi CLI (pi-coding-agent has no "acp" provider and would fail with
+        // `Unknown provider "acp"`). The pipeline pre-steps above already ran.
+        if let Some(config) = workflow_provider.as_ref().and_then(acp_handoff_config) {
+            return run_acp_handoff(
+                self,
+                prompt,
+                model,
+                working_dir,
+                shared_pid,
+                line_tx,
+                continue_session,
+                thinking_level,
+                pipe_system_prompt,
+                mcp_server_allowlist,
+                session_owner,
+                config,
+            )
+            .await;
+        }
         let resolved_provider = provider.unwrap_or("screenpipe").to_string();
         let (resolved_model, fell_back_from) = self
             .resolve_screenpipe_model(model, &resolved_provider)
