@@ -45,6 +45,7 @@ pub mod no_window;
 pub mod paths;
 pub mod permissions;
 pub mod pipes;
+pub mod process_output;
 pub mod raw_capture_ledger;
 pub mod raw_capture_metrics;
 pub mod starred_intervals;

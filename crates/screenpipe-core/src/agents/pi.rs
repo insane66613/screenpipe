@@ -3777,6 +3777,104 @@ pub fn try_lock_managed_pi_package(
     }
 }
 
+/// Consecutive contention deferrals of a managed-Pi repair before the
+/// deferral escalates to a hard error. A deferral means the install is
+/// known-broken but the exclusive package lease is held by a live session,
+/// so the repair is retried later; unbounded deferral would let a broken
+/// install be reported as ready forever.
+pub const MAX_MANAGED_PI_REPAIR_DEFERRALS: u32 = 5;
+
+/// Explicit outcome state of a managed-Pi repair, so a broken install can
+/// never be silently reported as ready: either the install was VERIFIED
+/// healthy, the repair was DEFERRED (contention, counted and retried), or
+/// there is a HARD error the caller must surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedPiRepairStatus {
+    /// Integrity verified healthy (or no repair has been needed yet).
+    Ready,
+    /// Repair postponed because the package lease was contended; counted and
+    /// retried on the next call.
+    Deferred { deferrals: u32 },
+    /// Repair failed, or deferrals exhausted; surface this error.
+    HardError(String),
+}
+
+/// Pure state machine behind the desktop app's `ManagedPiRepair`. Kept in
+/// core (and free of I/O and locking) so the state transitions — including
+/// max-deferral escalation — are unit-testable at the workspace level; the
+/// app owns the mutex and the lease/integrity checks around it.
+#[derive(Debug, Default)]
+pub struct ManagedPiRepairState {
+    failure: Option<(String, String)>,
+    deferrals: u32,
+}
+
+impl ManagedPiRepairState {
+    /// Const constructor so the desktop app can hold the state in a `static`.
+    pub const fn new() -> Self {
+        Self {
+            failure: None,
+            deferrals: 0,
+        }
+    }
+
+    /// A verified-healthy observation: clears any stored failure and resets
+    /// the deferral counter. This is the ONLY transition back to Ready.
+    pub fn mark_ready(&mut self) {
+        self.failure = None;
+        self.deferrals = 0;
+    }
+
+    pub fn status(&self) -> ManagedPiRepairStatus {
+        if let Some((_, error)) = &self.failure {
+            return ManagedPiRepairStatus::HardError(error.clone());
+        }
+        if self.deferrals > 0 {
+            return ManagedPiRepairStatus::Deferred {
+                deferrals: self.deferrals,
+            };
+        }
+        ManagedPiRepairStatus::Ready
+    }
+
+    pub fn deferrals(&self) -> u32 {
+        self.deferrals
+    }
+
+    /// The stored hard error for `reason`, if a previous attempt failed with
+    /// the same integrity reason. Used by automatic (timer) callers to avoid
+    /// re-running the package manager on every tick.
+    pub fn existing_failure(&self, reason: &str) -> Option<String> {
+        self.failure
+            .as_ref()
+            .filter(|(failed_reason, _)| failed_reason == reason)
+            .map(|(_, error)| error.clone())
+    }
+
+    /// Record a failed repair attempt as a hard error.
+    pub fn record_failure(&mut self, reason: String, error: String) {
+        self.failure = Some((reason, error));
+    }
+
+    /// Record a contention deferral (install known-broken, exclusive lease
+    /// held by a live session). Returns `Err` with the hard error once the
+    /// deferrals exceed [`MAX_MANAGED_PI_REPAIR_DEFERRALS`], and stores it so
+    /// subsequent automatic callers see the hard error instead of a silent
+    /// success.
+    pub fn record_deferral(&mut self, reason: &str) -> Result<(), String> {
+        self.deferrals += 1;
+        if self.deferrals > MAX_MANAGED_PI_REPAIR_DEFERRALS {
+            let error = format!(
+                "Managed Pi repair deferred {} times (install broken: {reason}) because the package lease stays contended; escalating to a hard error",
+                self.deferrals
+            );
+            self.failure = Some((reason.to_string(), error.clone()));
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 async fn try_read_managed_pi_package(entrypoint: &Path) -> Result<Option<std::fs::File>> {
     let Some(install_dir) = pi_local_install_dir().filter(|dir| entrypoint.starts_with(dir)) else {
         return Ok(None);
@@ -4968,6 +5066,78 @@ pub fn ensure_bash_available() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{ManagedPiRepairState, ManagedPiRepairStatus, MAX_MANAGED_PI_REPAIR_DEFERRALS};
+
+    #[test]
+    fn repair_state_starts_ready_and_defers_are_counted() {
+        let mut state = ManagedPiRepairState::default();
+        assert_eq!(state.status(), ManagedPiRepairStatus::Ready);
+
+        // Contention deferrals are explicit and counted, not silent success.
+        for n in 1..=MAX_MANAGED_PI_REPAIR_DEFERRALS {
+            state.record_deferral("missing cli.js").unwrap();
+            assert_eq!(
+                state.status(),
+                ManagedPiRepairStatus::Deferred { deferrals: n }
+            );
+        }
+    }
+
+    #[test]
+    fn repair_state_escalates_to_hard_error_past_max_deferrals() {
+        let mut state = ManagedPiRepairState::default();
+        for _ in 0..MAX_MANAGED_PI_REPAIR_DEFERRALS {
+            state.record_deferral("missing cli.js").unwrap();
+        }
+        // The next deferral escalates instead of silently succeeding...
+        let err = state
+            .record_deferral("missing cli.js")
+            .expect_err("deferrals past the max must escalate");
+        assert!(err.contains("escalating to a hard error"), "{err}");
+        assert!(matches!(
+            state.status(),
+            ManagedPiRepairStatus::HardError(_)
+        ));
+        // ...and the hard error is stored, so automatic (timer) callers see
+        // it via existing_failure instead of re-deferring silently.
+        assert_eq!(
+            state.existing_failure("missing cli.js").as_deref(),
+            Some(err.as_str())
+        );
+        // A different reason does not match the stored failure.
+        assert_eq!(state.existing_failure("corrupt package.json"), None);
+    }
+
+    #[test]
+    fn repair_state_mark_ready_is_the_only_reset() {
+        let mut state = ManagedPiRepairState::default();
+        state.record_deferral("missing cli.js").unwrap();
+        state.record_failure("missing cli.js".into(), "install failed".into());
+        assert!(matches!(
+            state.status(),
+            ManagedPiRepairStatus::HardError(_)
+        ));
+
+        // A failed repair does not reset the deferral streak...
+        assert_eq!(state.deferrals(), 1);
+        // ...only a verified-healthy observation does, clearing both.
+        state.mark_ready();
+        assert_eq!(state.status(), ManagedPiRepairStatus::Ready);
+        assert_eq!(state.deferrals(), 0);
+        assert_eq!(state.existing_failure("missing cli.js"), None);
+    }
+
+    #[test]
+    fn repair_state_existing_failure_matches_only_the_same_reason() {
+        let mut state = ManagedPiRepairState::default();
+        state.record_failure("missing cli.js".into(), "install failed".into());
+        assert_eq!(
+            state.existing_failure("missing cli.js").as_deref(),
+            Some("install failed")
+        );
+        assert_eq!(state.existing_failure("corrupt package.json"), None);
+    }
+
     #[test]
     fn managed_pi_package_leases_allow_readers_and_defer_writers() {
         let dir = tempfile::tempdir().unwrap();

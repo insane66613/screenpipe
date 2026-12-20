@@ -16,7 +16,7 @@ use specta::Type;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use tauri::Manager;
 use tokio::sync::oneshot;
 
@@ -264,7 +264,7 @@ use tracing::{debug, error, info, warn};
 /// Signals that the background Pi install has finished (success or failure).
 static PI_INSTALL_DONE: AtomicBool = AtomicBool::new(false);
 static MANAGED_PI_REPAIR: ManagedPiRepair = ManagedPiRepair {
-    failure: std::sync::Mutex::new(None),
+    state: std::sync::Mutex::new(screenpipe_core::agents::pi::ManagedPiRepairState::new()),
 };
 static REQUIRED_PI_PACKAGE_INSTALL_LOCK: std::sync::OnceLock<Mutex<()>> =
     std::sync::OnceLock::new();
@@ -1527,45 +1527,18 @@ fn run_command_output(mut cmd: Command) -> Result<Output, String> {
 /// than `timeout`. Used for package installs, which hold the exclusive
 /// `.package.lock` lease for their whole duration — an unbounded hung installer
 /// would block every Pi spawn ("Screenpipe is updating Pi") until restart.
+///
+/// Delegates to `screenpipe_core::process_output`, which drains stdout and
+/// stderr CONCURRENTLY (a child that fills one pipe buffer while we read the
+/// other used to deadlock the install), kills the whole process TREE on
+/// timeout via a Windows Job Object with KILL_ON_JOB_CLOSE (a child-only
+/// kill used to leave npm/bun grandchildren alive holding the pipes and the
+/// lease), and bounds the post-kill wait with an escalating deadline.
 fn run_command_output_with_timeout(
     mut cmd: Command,
     timeout: std::time::Duration,
 ) -> Result<Output, String> {
-    apply_no_window(&mut cmd);
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn: {}", e))?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait failed: {e}"))? {
-            let stdout = child.stdout.take().map(|mut s| {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
-                buf
-            });
-            let stderr = child.stderr.take().map(|mut s| {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
-                buf
-            });
-            return Ok(Output {
-                status,
-                stdout: stdout.unwrap_or_default(),
-                stderr: stderr.unwrap_or_default(),
-            });
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "command timed out after {}s and was killed",
-                timeout.as_secs()
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    screenpipe_core::process_output::run_command_output_with_timeout(&mut cmd, timeout)
 }
 
 fn format_install_failure(tool: &str, output: &Output) -> String {
@@ -1782,7 +1755,7 @@ fn repair_local_pi_install(install_dir: &Path, bun: &str, reason: &str) -> Resul
 
 #[derive(Default)]
 struct ManagedPiRepair {
-    failure: std::sync::Mutex<Option<(String, String)>>,
+    state: std::sync::Mutex<screenpipe_core::agents::pi::ManagedPiRepairState>,
 }
 
 fn managed_package_lease(install_dir: &Path, exclusive: bool) -> Result<std::fs::File, String> {
@@ -1820,46 +1793,64 @@ impl ManagedPiRepair {
         repair: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(), String> {
         use std::sync::TryLockError;
-        let (mut failure, retry_failed) = match self.failure.try_lock() {
-            Ok(failure) => (failure, retry_failed),
+        let (mut state, retry_failed) = match self.state.try_lock() {
+            Ok(state) => (state, retry_failed),
             Err(TryLockError::WouldBlock) => (
-                self.failure
+                self.state
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()),
                 false,
             ),
             Err(TryLockError::Poisoned(error)) => (error.into_inner(), retry_failed),
         };
-        {
+        let first_reason = {
             let _lease = managed_package_lease(install_dir, false)?;
-            if local_pi_install_integrity_error(install_dir).is_none() {
-                *failure = None;
-                return Ok(());
+            match local_pi_install_integrity_error(install_dir) {
+                None => {
+                    // Verified healthy: the only transition back to Ready.
+                    state.mark_ready();
+                    return Ok(());
+                }
+                Some(reason) => reason,
             }
-        }
+        };
 
         // If a live Pi session still holds a shared lease, defer the repair
         // instead of failing the caller: spawning surfaces real breakage,
         // while a false-positive integrity failure should not kill the run.
+        // The deferral is EXPLICIT and counted (Deferred state): past
+        // MAX_MANAGED_PI_REPAIR_DEFERRALS consecutive deferrals it escalates
+        // to a hard error instead of silently reporting the broken install
+        // as ready forever.
         let _lease = match managed_package_lease(install_dir, true) {
             Ok(lease) => lease,
-            Err(error) => {
-                warn!("Managed Pi repair deferred: {error}");
-                return Ok(());
-            }
+            Err(error) => match state.record_deferral(&first_reason) {
+                Ok(()) => {
+                    warn!(
+                        "Managed Pi repair deferred ({}/{}): {error}",
+                        state.deferrals(),
+                        screenpipe_core::agents::pi::MAX_MANAGED_PI_REPAIR_DEFERRALS
+                    );
+                    return Ok(());
+                }
+                Err(escalated) => {
+                    warn!("{escalated}");
+                    return Err(escalated);
+                }
+            },
         };
         let Some(reason) = local_pi_install_integrity_error(install_dir) else {
-            *failure = None;
+            // Another writer repaired the install while we waited for the
+            // lease: verified healthy, back to Ready.
+            state.mark_ready();
             return Ok(());
         };
         // An automatic caller may be a timer. Preserve the failed attempt
         // until the install is observed healthy or Install Pi is requested
         // again, instead of re-running the package manager on each tick.
         if !retry_failed {
-            if let Some((failed_reason, error)) = failure.as_ref() {
-                if *failed_reason == reason {
-                    return Err(error.clone());
-                }
+            if let Some(error) = state.existing_failure(&reason) {
+                return Err(error);
             }
         }
 
@@ -1868,14 +1859,14 @@ impl ManagedPiRepair {
             .and_then(|()| local_pi_install_integrity_error(install_dir).map_or(Ok(()), Err))
         {
             Ok(()) => {
-                *failure = None;
+                state.mark_ready();
                 warn!(%reason, outcome = "repaired", "Managed Pi integrity failure recovered");
                 Ok(())
             }
             Err(error) => {
                 let error = format!("Managed Pi repair failed ({reason}): {error}");
                 warn!("{error}");
-                *failure = Some((reason, error.clone()));
+                state.record_failure(reason, error.clone());
                 Err(error)
             }
         }
@@ -6331,7 +6322,7 @@ pub fn ensure_pi_installed_background() {
 
 fn install_pi_at_startup() -> Result<(), String> {
     let _install = MANAGED_PI_REPAIR
-        .failure
+        .state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let install_dir = pi_local_install_dir()

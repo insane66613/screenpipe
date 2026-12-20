@@ -15,11 +15,16 @@
 //! squeezing more state into the cursor.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{de::DeserializeOwned, Serialize};
 use tracing::warn;
 
 use crate::error::SyncError;
+
+/// Monotonic per-process counter so two writers in the same process (and
+/// same nanosecond) still get distinct tmp names.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct Cursor<T> {
     path: PathBuf,
@@ -69,20 +74,49 @@ where
         }
     }
 
-    /// Atomic save — write to `<path>.tmp` then rename. On crash, you
-    /// either see the old cursor or the new one, never a half-written
-    /// file. Returns I/O errors verbatim so callers can decide whether to
+    /// Atomic save — write to a unique sibling tmp file then rename. On
+    /// crash, you either see the old cursor or the new one, never a
+    /// half-written file. The tmp name is unique per writer (pid + nanos +
+    /// counter): a fixed `<path>.tmp` let concurrent writers clobber each
+    /// other's tmp file, so one writer's rename could publish another
+    /// writer's half-written bytes or fail with the tmp already moved.
+    /// Returns I/O errors verbatim so callers can decide whether to
     /// skip cursor advancement for one tick.
     pub fn save(&self, state: &T) -> Result<(), SyncError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let raw = serde_json::to_vec(state)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &self.path)?;
+        let tmp = unique_tmp_path(&self.path);
+        if let Err(e) = std::fs::write(&tmp, &raw) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
+}
+
+/// A tmp path next to `path` (same directory, so the rename stays atomic)
+/// whose name is unique to this writer: file name + pid + nanosecond time +
+/// process-local counter.
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{}.{}.tmp",
+        std::process::id(),
+        nanos,
+        counter
+    ));
+    path.with_file_name(name)
 }
 
 #[cfg(test)]
@@ -134,5 +168,69 @@ mod tests {
             let name = name.to_string_lossy();
             assert!(!name.ends_with(".tmp"), "tmp leak: {name}");
         }
+    }
+
+    /// N threads saving the SAME cursor concurrently must all succeed and
+    /// leave a parseable final file. With the old fixed `<path>.tmp` name,
+    /// writers clobbered each other's tmp file: one writer's rename could
+    /// move another writer's half-written bytes into place, or fail because
+    /// the tmp was already renamed away.
+    #[test]
+    fn concurrent_saves_to_the_same_cursor_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cur.json");
+        const WRITERS: u32 = 16;
+        const SAVES_PER_WRITER: u32 = 25;
+
+        let mut handles = Vec::new();
+        for w in 0..WRITERS {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let c: Cursor<State> = Cursor::at(&path);
+                for i in 0..SAVES_PER_WRITER {
+                    let state = State {
+                        last_ts: Some(format!("writer-{w}-save-{i}")),
+                        count: w * SAVES_PER_WRITER + i,
+                    };
+                    c.save(&state).unwrap_or_else(|e| {
+                        panic!("writer {w} save {i} failed: {e}");
+                    });
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // The final file must parse as valid cursor JSON...
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: State = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("final cursor is not valid JSON: {e}; raw: {raw}"));
+        // ...and must be one of the states actually written (no torn mix).
+        let w = parsed.count / SAVES_PER_WRITER;
+        let i = parsed.count % SAVES_PER_WRITER;
+        assert!(w < WRITERS && i < SAVES_PER_WRITER);
+        assert_eq!(
+            parsed.last_ts.as_deref(),
+            Some(format!("writer-{w}-save-{i}").as_str())
+        );
+
+        // No tmp files left behind.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(!name.ends_with(".tmp"), "tmp leak: {name}");
+        }
+    }
+
+    #[test]
+    fn unique_tmp_names_differ_per_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cur.json");
+        let a = unique_tmp_path(&path);
+        let b = unique_tmp_path(&path);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), b.parent());
+        assert_eq!(a.parent(), Some(dir.path()));
     }
 }
