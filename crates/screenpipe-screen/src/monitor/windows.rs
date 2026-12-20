@@ -51,6 +51,33 @@ fn same_streaming_geometry(
     }
 }
 
+/// Bounded admission for the per-monitor recorder mutex. A detached worker
+/// stuck in a native readback holds this lock; captures must fail fast and
+/// closed rather than queue behind it indefinitely.
+fn lock_recorder_bounded(
+    mutex: &Arc<std::sync::Mutex<Option<RecorderCapture>>>,
+) -> Result<std::sync::MutexGuard<'_, Option<RecorderCapture>>> {
+    const TOTAL: std::time::Duration = std::time::Duration::from_millis(2000);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+    let deadline = std::time::Instant::now() + TOTAL;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                return Err(anyhow::anyhow!("WGC recorder lock poisoned: {error}"));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow::anyhow!(
+                        "WGC recorder busy; capture withheld rather than queueing behind a stuck worker"
+                    ));
+                }
+                std::thread::sleep(STEP);
+            }
+        }
+    }
+}
+
 impl SafeMonitor {
     // Windows: Create from xcap monitor
     // NOTE: We don't cache the XcapMonitor because on Windows it contains
@@ -76,6 +103,8 @@ impl SafeMonitor {
             privacy_session: Arc::new(crate::screenshot_privacy::WindowsPrivacySession::default()),
             persistent_capture_disabled: Arc::new(AtomicBool::new(false)),
             persistent_capture_failures: Arc::new(AtomicU32::new(0)),
+            capture_job_in_flight: Arc::new(AtomicBool::new(false)),
+            capture_worker_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -169,9 +198,9 @@ impl SafeMonitor {
         let monitor_id = self.monitor_id;
         let persistent = self.recorder_capture.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = persistent
-                .lock()
-                .map_err(|e| anyhow::anyhow!("persistent capture mutex poisoned: {}", e))?;
+            // Bounded admission: a worker stuck in a native readback holds this
+            // mutex; fail fast (closed) instead of blocking behind it.
+            let mut guard = lock_recorder_bounded(&persistent)?;
             // A Streaming CPU fallback can stage the current shader-source texture
             // while its session is live and the display layout is unchanged.
             if guard.as_ref().is_some_and(|recorder| {
@@ -233,6 +262,20 @@ impl SafeMonitor {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<NativeFrame> {
         let monitor_id = self.monitor_id;
+        // At most one native capture job in flight per monitor. The claim is
+        // released by the worker itself when it exits (not by this frame), so
+        // a worker stuck in a native readback makes later captures fail fast
+        // and closed instead of piling onto the recorder mutex.
+        if self
+            .capture_job_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(anyhow::anyhow!(
+                "window-filtered capture already in flight for monitor {monitor_id}"
+            ));
+        }
+        self.capture_worker_cancel.store(false, Ordering::SeqCst);
         let persistent = self.recorder_capture.clone();
         // Hold the privacy gate permit in this async frame instead of moving it
         // into the blocking worker: spawn_blocking closures cannot be
@@ -241,18 +284,27 @@ impl SafeMonitor {
         // still busy" storm). The join below is bounded; on timeout this frame
         // returns and drops the permit, unblocking the next capture.
         let _permit = permit;
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_flight = self.capture_job_in_flight.clone();
+        let cancel = self.capture_worker_cancel.clone();
         let worker_cancel = cancel.clone();
         let work = tokio::task::spawn_blocking(move || {
+            // Release the in-flight claim when the worker exits for any reason
+            // (including panic unwinding) so a finished worker never wedges
+            // later captures.
+            struct ReleaseOnDrop(Arc<AtomicBool>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _release = ReleaseOnDrop(in_flight);
             let latest_masks = move |width: u32, height: u32, qpc: i64| {
-                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                if worker_cancel.load(Ordering::SeqCst) {
                     return Err(anyhow::anyhow!("window-filtered capture cancelled"));
                 }
                 latest_masks(width, height, qpc)
             };
-            let mut guard = persistent
-                .lock()
-                .map_err(|_| anyhow::anyhow!("WGC recorder lock poisoned"))?;
+            let mut guard = lock_recorder_bounded(&persistent)?;
             if !guard.as_ref().is_some_and(|recorder| {
                 recorder.gpu_source
                     && !recorder.capture.is_closed()
@@ -285,11 +337,15 @@ impl SafeMonitor {
         match tokio::time::timeout(WORKER_TIMEOUT, work).await {
             Ok(result) => result.map_err(|error| anyhow::anyhow!("capture task panicked: {error}"))?,
             Err(_) => {
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Fail closed: drop the frame. The per-monitor cancel flag lets
+                // the detached worker abort its mask walk at the next callback;
+                // the in-flight claim stays held until the worker actually
+                // exits, so later captures fail fast instead of queueing.
+                cancel.store(true, Ordering::SeqCst);
                 tracing::warn!(
                     monitor_id,
                     timeout_ms = WORKER_TIMEOUT.as_millis() as u64,
-                    "window-filtered capture worker timed out; releasing privacy gate"
+                    "window-filtered capture worker timed out; frame withheld"
                 );
                 return Err(anyhow::anyhow!(
                     "window-filtered capture worker timed out after {}s",
@@ -840,6 +896,37 @@ mod tests {
         assert!(
             monitor.persistent_capture.lock().unwrap().is_none(),
             "RDP capture must not retain a WGC session"
+        );
+    }
+
+    #[test]
+    fn recorder_lock_bounded_admission_fails_closed_when_held() {
+        let mutex = Arc::new(std::sync::Mutex::new(None::<RecorderCapture>));
+        // Free: admits immediately.
+        let guard = lock_recorder_bounded(&mutex).expect("free lock admits immediately");
+        drop(guard);
+
+        // Held (e.g. by a worker stuck in a native readback): waits out the
+        // bound, then fails closed instead of blocking indefinitely.
+        let held = mutex.lock().unwrap();
+        let started = std::time::Instant::now();
+        let result = lock_recorder_bounded(&mutex);
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "held lock must fail closed");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2000),
+            "must wait out the admission bound, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "must not block indefinitely, got {elapsed:?}"
+        );
+        drop(held);
+
+        // Released: admits again.
+        assert!(
+            lock_recorder_bounded(&mutex).is_ok(),
+            "released lock admits again"
         );
     }
 }

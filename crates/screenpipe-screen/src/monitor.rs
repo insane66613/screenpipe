@@ -149,6 +149,18 @@ pub struct SafeMonitor {
     /// Consecutive persistent init failures for this monitor.
     #[cfg(target_os = "windows")]
     persistent_capture_failures: Arc<AtomicU32>,
+    /// At most one native privacy-capture job in flight per monitor. Claimed
+    /// by the async frame before spawning the blocking worker and released by
+    /// the worker itself when it exits, so a worker stuck in a native readback
+    /// makes later captures fail fast (closed) instead of piling onto the
+    /// recorder mutex.
+    #[cfg(target_os = "windows")]
+    capture_job_in_flight: Arc<AtomicBool>,
+    /// Per-monitor cancel flag for the in-flight capture worker. Allocated once
+    /// per monitor (never per frame); set when the async frame's join deadline
+    /// expires so the worker aborts its mask walk at the next callback.
+    #[cfg(target_os = "windows")]
+    capture_worker_cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +316,10 @@ mod tests {
             persistent_capture_disabled: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
             persistent_capture_failures: Arc::new(AtomicU32::new(0)),
+            #[cfg(target_os = "windows")]
+            capture_job_in_flight: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            capture_worker_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 

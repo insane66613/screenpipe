@@ -381,6 +381,38 @@ fn streaming_masks(
         .unwrap_or_default()
 }
 
+/// Bound for the privacy session lock inside the WGC capture callback: the
+/// callback runs on the capture thread, so it gets a much shorter wait than
+/// worker threads before failing the frame closed.
+const CALLBACK_LOCK_TOTAL: Duration = Duration::from_millis(50);
+
+/// Bounded admission for the privacy session mutex. A detached capture worker
+/// stuck in a window walk holds this lock; frames must fail closed rather than
+/// block a thread indefinitely behind it.
+fn lock_privacy_bounded(
+    privacy: &super::WindowsPrivacySession,
+    total: Duration,
+) -> Result<std::sync::MutexGuard<'_, PrivacySession>> {
+    const STEP: Duration = Duration::from_millis(5);
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        match privacy.inner.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                return Err(anyhow!("privacy session mutex poisoned: {error}"));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "privacy session busy; frame withheld rather than queueing behind a stuck worker"
+                    ));
+                }
+                std::thread::sleep(STEP);
+            }
+        }
+    }
+}
+
 pub(super) async fn capture_filtered(
     monitor: &SafeMonitor,
     filters: &WindowFilters,
@@ -409,10 +441,10 @@ pub(super) async fn capture_filtered(
                 {
                     return Ok((None, false));
                 }
-                let mut session = privacy
-                    .inner
-                    .lock()
-                    .map_err(|_| anyhow!("privacy session mutex poisoned"))?;
+                // Bounded admission inside the capture callback: this runs on
+                // the WGC capture thread, so it must never block indefinitely
+                // behind a privacy session lock held by a stuck worker.
+                let mut session = lock_privacy_bounded(&privacy, CALLBACK_LOCK_TOTAL)?;
                 Ok(streaming_masks(
                     &mut session,
                     &planned,
@@ -440,9 +472,22 @@ pub(super) async fn capture_filtered(
                         frame.captured_at,
                     );
                     pixels.streaming_mask_verified = frame.streaming_mask_verified;
-                    return Ok(mark_unverified_if_geometry_changed(
-                        monitor, &geometry, pixels,
-                    ));
+                    // Fail closed: the recording stream drops unverified frames,
+                    // but the snapshot path stores whatever Ok returns — so
+                    // pixels without a verified mask plan, or captured across a
+                    // geometry change, must be withheld as errors, never
+                    // returned as Ok.
+                    if !pixels.streaming_mask_verified {
+                        return Err(anyhow!(
+                            "streaming mask observation uncertain; frame withheld"
+                        ));
+                    }
+                    if !std::sync::Arc::ptr_eq(&geometry, &monitor.streaming_geometry()) {
+                        return Err(anyhow!(
+                            "monitor geometry changed during streaming capture; frame withheld"
+                        ));
+                    }
+                    return Ok(pixels);
                 }
                 Err(error) => tracing::warn!(
                     monitor_id = monitor.id(),
@@ -492,10 +537,7 @@ pub(super) async fn capture_filtered(
     // the permit, so a stuck worker cannot wedge the gate forever.
     let _permit = permit;
     let work = tokio::task::spawn_blocking(move || {
-        privacy
-            .inner
-            .lock()
-            .map_err(|_| anyhow!("privacy session mutex poisoned"))?
+        lock_privacy_bounded(&privacy, Duration::from_secs(2))?
             .streaming
             .take();
         let before = snapshot_masks(&geometry, &filters, sources, &excluded_ids)
@@ -568,19 +610,42 @@ async fn capture_streaming_cpu(
     )
     .await
     .map_err(|_| anyhow!("window-filtered capture timed out waiting for the recorder"))??;
+    // Fail closed: a frame that does not correspond to the admitted geometry
+    // cannot be masked correctly, so it is withheld instead of returned
+    // unmasked.
+    anyhow::ensure!(
+        (candidate.image.width(), candidate.image.height()) == (geometry.width, geometry.height)
+            && std::sync::Arc::ptr_eq(&monitor.streaming_geometry(), &geometry),
+        "monitor geometry changed during capture; frame withheld"
+    );
+    // Observe the mask plan on a blocking thread with a bound: privacy.inner
+    // must not be locked synchronously on the async executor, and a lock held
+    // by a stuck worker must fail the frame closed instead of hanging it.
     let privacy = monitor.privacy_session();
-    let masks = if (candidate.image.width(), candidate.image.height())
-        == (geometry.width, geometry.height)
-        && std::sync::Arc::ptr_eq(&monitor.streaming_geometry(), &geometry)
-    {
-        let mut session = privacy
-            .inner
-            .lock()
-            .map_err(|_| anyhow!("privacy session mutex poisoned"))?;
-        streaming_masks(&mut session, &geometry, filters, sources, excluded_ids).0
-    } else {
-        None
+    let (masks, certain) = {
+        let privacy = privacy.clone();
+        let geometry = geometry.clone();
+        let filters = filters.clone();
+        let ids = excluded_ids.to_vec();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                let mut session = lock_privacy_bounded(&privacy, Duration::from_secs(2))?;
+                Ok::<_, anyhow::Error>(streaming_masks(
+                    &mut session, &geometry, &filters, sources, &ids,
+                ))
+            }),
+        )
+        .await
+        .map_err(|_| anyhow!("window-filtered capture timed out observing exclusions"))?
+        .map_err(|error| anyhow!("mask observation worker failed: {error}"))??
     };
+    // Fail closed: pixels rendered under an uncertain mask plan must not
+    // escape, even when masked with a retained prior plan.
+    anyhow::ensure!(
+        certain,
+        "streaming mask observation uncertain; frame withheld"
+    );
     let work = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "screenshot-benchmark")]
         privacy
@@ -613,20 +678,10 @@ async fn capture_streaming_cpu(
         .await
         .map_err(|_| anyhow!("Windows streaming mask worker timed out"))?
         .context("Windows streaming mask worker failed")??;
-    Ok(mark_unverified_if_geometry_changed(
-        monitor, &geometry, result,
-    ))
-}
-
-fn mark_unverified_if_geometry_changed(
-    monitor: &SafeMonitor,
-    admitted: &std::sync::Arc<MonitorData>,
-    mut frame: super::CapturedPixels,
-) -> super::CapturedPixels {
-    if !std::sync::Arc::ptr_eq(admitted, &monitor.streaming_geometry()) {
-        frame.streaming_mask_verified = false;
-    }
-    frame
+    // Geometry was verified before masking and the mask observation was
+    // certain, so these pixels are safe to return; the streaming verified
+    // flag stays false (CPU path), which the recording stream still honors.
+    Ok(result)
 }
 
 fn pixels(
@@ -653,6 +708,39 @@ fn pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_lock_bounded_admission_fails_closed_when_held() {
+        let privacy = crate::screenshot_privacy::WindowsPrivacySession::default();
+        // Free: admits immediately.
+        assert!(
+            lock_privacy_bounded(&privacy, Duration::from_millis(50)).is_ok(),
+            "free lock admits immediately"
+        );
+
+        // Held (e.g. by a worker stuck in a window walk): waits out the bound,
+        // then fails closed instead of blocking the thread indefinitely.
+        let held = privacy.inner.lock().unwrap();
+        let started = std::time::Instant::now();
+        let result = lock_privacy_bounded(&privacy, Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "held lock must fail closed");
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "must wait out the bound, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must not block indefinitely, got {elapsed:?}"
+        );
+        drop(held);
+
+        // Released: admits again.
+        assert!(
+            lock_privacy_bounded(&privacy, Duration::from_millis(50)).is_ok(),
+            "released lock admits again"
+        );
+    }
 
     #[test]
     fn display_pixels_survive_outside_detected_exclusion() {
