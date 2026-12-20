@@ -1433,6 +1433,17 @@ pub fn get_cloud_token() -> Option<String> {
         .map(String::from)
 }
 
+/// Whether consumer paid-feature caps (e.g. the 2 custom-pipe limit) apply.
+/// `dev_bypass` is `cfg!(debug_assertions)` at call sites: debug builds bypass
+/// consumer billing while developing locally — same rule as
+/// `server_access_policy`'s dev bypass. Release builds never bypass.
+///
+/// NOT a Tauri command: the bypass decision must never be caller-supplied over
+/// IPC. Native enforcement call sites pass `cfg!(debug_assertions)` directly.
+pub(crate) fn restrict_paid_local_features(restricts: bool, dev_bypass: bool) -> bool {
+    !dev_bypass && restricts
+}
+
 /// Push a fresh cloud-auth token into the running sidecar.
 ///
 /// The frontend invokes this on every sign-in (after `loadUser` writes
@@ -1450,16 +1461,6 @@ pub fn get_cloud_token() -> Option<String> {
 /// Both the local `/v1/chat/completions` proxy and the pi-agent's
 /// `models.json` apiKey share the same `Arc<ArcSwap<Option<String>>>`,
 /// so one write here updates both readers on the next pipe run.
-#[tauri::command]
-#[specta::specta]
-/// Whether consumer paid-feature caps (e.g. the 2 custom-pipe limit) apply.
-/// `dev_bypass` is `cfg!(debug_assertions)` at call sites: debug builds bypass
-/// consumer billing while developing locally — same rule as
-/// `server_access_policy`'s dev bypass. Release builds never bypass.
-pub fn restrict_paid_local_features(restricts: bool, dev_bypass: bool) -> bool {
-    !dev_bypass && restricts
-}
-
 #[tauri::command]
 #[specta::specta]
 pub async fn set_cloud_token(

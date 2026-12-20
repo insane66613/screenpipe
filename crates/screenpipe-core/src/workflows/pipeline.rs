@@ -44,6 +44,7 @@ pub fn task_at(path: &Path) -> Option<&str> {
 pub fn admission(usage: &Value) -> Result<(), (&'static str, &'static str)> {
     admission_for_model(usage, "auto", false)
 }
+#[cfg(test)]
 fn admission_for_model(usage: &Value, model: &str, dev_bypass: bool) -> Result<(), (&'static str, &'static str)> {
     admission_for_provider(usage, model, "screenpipe", dev_bypass)
 }
