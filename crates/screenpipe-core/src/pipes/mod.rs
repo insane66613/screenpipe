@@ -7874,11 +7874,29 @@ impl PipeManager {
             }
         }
 
-        // Local dev build: keep legacy workflow pipes (workflow-activity,
-        // workflow-patterns, workflow-procedures, workflow-timing,
-        // workflow-discovery) enabled. Upstream #8066 retired them and this
-        // loop force-disabled them on every startup, wiping the user's
-        // workflow automations. Do not re-add the disable loop here.
+        // Release builds retire the legacy workflow pipes (upstream #8066):
+        // force-disable them on every startup so they cannot keep running.
+        // Debug/dev builds keep them enabled so local workflow automations
+        // survive; the retirement loop is compiled out there.
+        if !cfg!(debug_assertions) {
+            const RETIRED_WORKFLOW_PIPES: &[&str] = &[
+                "workflow-activity",
+                "workflow-patterns",
+                "workflow-procedures",
+                "workflow-timing",
+                "workflow-discovery",
+            ];
+            for name in RETIRED_WORKFLOW_PIPES {
+                let pipe_md = self.pipes_dir.join(name).join("pipe.md");
+                if let Ok(local) = std::fs::read_to_string(&pipe_md) {
+                    if local.contains("\nenabled: true\n") {
+                        let disabled = local.replacen("\nenabled: true\n", "\nenabled: false\n", 1);
+                        atomic_write(&pipe_md, &disabled)?;
+                        info!("disabled retired legacy workflow pipe '{}'", name);
+                    }
+                }
+            }
+        }
 
         Ok(())
     }

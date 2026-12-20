@@ -326,3 +326,54 @@ it("polls each role once without reloading the completed catalog", async () => {
   expect(fetchMock.mock.calls.filter(([path]) => String(path).includes("/executions?"))).toHaveLength(4);
   expect(fetchMock.mock.calls.some(([path]) => path === "/workflows/catalog")).toBe(false);
 });
+
+describe("legacy workflow task retirement", () => {
+  const retired = ["workflow-activity", "workflow-patterns", "workflow-procedures", "workflow-timing", "workflow-discovery"];
+  // Make the retired tasks look installed and enabled, like an upgrade from
+  // a pre-#8066 install.
+  const withRetiredInstalled = () => {
+    const original = fetchMock.getMockImplementation()!;
+    const retiredEnabled = new Map(retired.map(task => [task, true]));
+    fetchMock.mockImplementation(async (path, init) => {
+      const url = String(path);
+      const task = retired.find(t => url.startsWith(`/pipes/${t}`));
+      if (task) {
+        if (url.endsWith("/enable")) { retiredEnabled.set(task, JSON.parse(String(init?.body)).enabled); return response({ success: true }); }
+        if (url.endsWith("/stop")) return response({ success: true });
+        return response({ data: { config: { enabled: retiredEnabled.get(task), title: task } } });
+      }
+      return original(path, init);
+    });
+    return retiredEnabled;
+  };
+
+  it("disables and stops retired legacy tasks on opt-in in release builds", async () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "false");
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      const retiredEnabled = withRetiredInstalled();
+      await enableWorkflowTask();
+      const calls = fetchMock.mock.calls.map(([path]) => String(path));
+      for (const task of retired) {
+        expect(calls).toContain(`/pipes/${task}/enable`);
+        expect(calls).toContain(`/pipes/${task}/stop`);
+        expect(retiredEnabled.get(task)).toBe(false);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps retired legacy tasks enabled on opt-in in debug builds", async () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    try {
+      const retiredEnabled = withRetiredInstalled();
+      await enableWorkflowTask();
+      const calls = fetchMock.mock.calls.map(([path]) => String(path));
+      expect(calls.some(path => retired.some(task => path.startsWith(`/pipes/${task}`)))).toBe(false);
+      expect([...retiredEnabled.values()].every(Boolean)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

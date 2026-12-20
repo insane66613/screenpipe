@@ -65,14 +65,31 @@ export async function loadWorkflowTaskSetup(): Promise<WorkflowTaskSetup> {
 }
 
 // Only the explicit enable action opts in. Scheduling stays in the Pipe harness.
+// Release builds retire the legacy workflow tasks on opt-in (upstream #8066):
+// disable and stop them so they cannot keep running. Dev/debug builds keep
+// them enabled alongside the new group so local workflow automations survive.
+function isDebugBuild(): boolean {
+  return (
+    process.env.TAURI_ENV_DEBUG === "true" ||
+    process.env.NODE_ENV === "development"
+  );
+}
+
 export async function enableWorkflowTask() {
   await ensureWorkflowTask();
   requireWorkflowsRollout();
   await syncWorkflowsRollout(true);
-  // Local dev build: keep the legacy workflow tasks (RETIRED_WORKFLOW_TASKS)
-  // enabled alongside the new group — upstream #8066 disabled them on opt-in,
-  // which wiped existing workflow automations. Do not re-add that disable loop.
-  void RETIRED_WORKFLOW_TASKS;
+  if (!isDebugBuild()) {
+    // Explicit opt-in replaces the old group, preserving its files and custom
+    // prompts. A disabled old pipe can still be inspected or re-enabled by its owner.
+    for (const task of RETIRED_WORKFLOW_TASKS) {
+      const response = await localFetch(`/pipes/${task}`);
+      if (response.status === 404) continue;
+      if (!response.ok) throw new Error("Could not inspect the previous workflow tasks.");
+      await request(`/pipes/${task}/enable`, { enabled: false });
+      await request(`/pipes/${task}/stop`, {});
+    }
+  }
   // Enable Discover last so a scheduled entry cannot outrun setup.
   for (const task of [...WORKFLOW_TASKS].reverse()) await request(`/pipes/${task}/enable`, { enabled: true });
   const setup = await loadWorkflowTaskSetup();
