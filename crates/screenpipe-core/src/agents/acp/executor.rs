@@ -13,8 +13,27 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+/// Bound for the mirrored stderr tail file.
+const ACP_STDERR_TAIL_CAP_BYTES: usize = 64 * 1024;
+/// Bound for the in-memory stderr returned with a completed run (as before).
+const ACP_STDERR_MEMORY_CAP_BYTES: usize = 256 * 1024;
+/// Startup watchdog: one deadline, started after spawn, covering prompt
+/// delivery (write/flush) and the first runtime stdout line. The runtime
+/// emits its first `acp_status` line right after config load and before the
+/// adapter spawns, so this bound cannot false-positive on first-run package
+/// downloads (those happen after the first status line).
+const ACP_RUNTIME_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound for reaping the child after the watchdog fires.
+const ACP_WATCHDOG_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound for joining the stderr reader after the watchdog fires (a descendant
+/// holding the pipe open must not hang cleanup).
+const ACP_WATCHDOG_STDERR_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap for the stderr excerpt embedded in the watchdog error message.
+const ACP_WATCHDOG_STDERR_EXCERPT_BYTES: usize = 2000;
 
 /// ACP adapter configuration stored inside a provider preset.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +64,60 @@ pub struct AcpExecutor {
     gateway_url: String,
     local_api_port: u16,
     local_api_key: Option<String>,
+}
+
+/// Outcome of waiting for the first line of the runtime's stdout under a
+/// deadline. Distinguishes a line, EOF, an I/O error, and deadline expiry so
+/// callers can report exactly what was observed.
+#[derive(Debug, PartialEq, Eq)]
+enum FirstOutput {
+    Line(String),
+    Eof,
+    IoError(String),
+    Elapsed,
+}
+
+/// Wait for the first line of `lines` under `timeout`.
+async fn await_first_output<B>(lines: &mut tokio::io::Lines<B>, timeout: Duration) -> FirstOutput
+where
+    B: tokio::io::AsyncBufRead + Unpin,
+{
+    match tokio::time::timeout(timeout, lines.next_line()).await {
+        Ok(Ok(Some(line))) => FirstOutput::Line(line),
+        Ok(Ok(None)) => FirstOutput::Eof,
+        Ok(Err(error)) => FirstOutput::IoError(error.to_string()),
+        Err(_) => FirstOutput::Elapsed,
+    }
+}
+
+/// Char-boundary-safe suffix truncation (keeps the most recent bytes).
+fn tail_chars(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Kill the runtime's process group after the startup watchdog fires, then
+/// reap the child and join the stderr reader — both under bounds, so a
+/// descendant holding a pipe open cannot hang cleanup. Returns the captured
+/// stderr for the error message.
+async fn reap_after_startup_timeout(
+    child: &mut tokio::process::Child,
+    pid: u32,
+    stderr_task: tokio::task::JoinHandle<String>,
+) -> String {
+    let _ = crate::agents::pi::kill_process_group(pid);
+    let _ = tokio::time::timeout(ACP_WATCHDOG_REAP_TIMEOUT, child.wait()).await;
+    tokio::time::timeout(ACP_WATCHDOG_STDERR_JOIN_TIMEOUT, stderr_task)
+        .await
+        .ok()
+        .and_then(|joined| joined.ok())
+        .unwrap_or_default()
 }
 
 impl AcpExecutor {
@@ -310,26 +383,110 @@ impl AcpExecutor {
             .stderr
             .take()
             .ok_or_else(|| anyhow!("ACP runtime stderr unavailable"))?;
+
+        // Continuously drain runtime stderr into memory (capped, as before)
+        // and into a bounded tail file in the working directory, so the pipe
+        // scheduler can snapshot diagnostics even when the run times out and
+        // this future is dropped. Draining line by line (rather than stopping
+        // at the cap) also keeps the child from blocking on a full stderr pipe.
+        let stderr_tail_path = working_dir.join(crate::agents::ACP_STDERR_TAIL_FILE);
+        let _ = std::fs::write(&stderr_tail_path, b"");
         let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).take(256 * 1024);
+            let mut reader = BufReader::new(stderr);
             let mut output = String::new();
-            let _ = reader.read_to_string(&mut output).await;
+            let mut tail = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if output.len() < ACP_STDERR_MEMORY_CAP_BYTES {
+                            output.push_str(&line);
+                        }
+                        tail.push_str(&line);
+                        if tail.len() > ACP_STDERR_TAIL_CAP_BYTES {
+                            let mut cut = tail.len() - ACP_STDERR_TAIL_CAP_BYTES;
+                            while !tail.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            tail.drain(..cut);
+                        }
+                        let _ = std::fs::write(&stderr_tail_path, tail.as_bytes());
+                    }
+                    Err(_) => break,
+                }
+            }
             output
         });
 
         let request_id = uuid::Uuid::new_v4().to_string();
         let request = json!({ "type": "prompt", "id": request_id, "message": prompt });
-        stdin.write_all(request.to_string().as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
 
-        let mut stdout = BufReader::new(stdout).lines();
+        // Startup watchdog: one deadline, started after spawn, covering prompt
+        // delivery (write/flush) and the first runtime stdout line. A runtime
+        // that never emits anything fails fast with a clear error instead of
+        // burning the pipe's full timeout silently.
+        let mut stdout_lines = BufReader::new(stdout).lines();
+        let startup_deadline = tokio::time::Instant::now() + ACP_RUNTIME_FIRST_OUTPUT_TIMEOUT;
+        let prompt_delivery = async move {
+            stdin.write_all(request.to_string().as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await?;
+            Ok::<_, std::io::Error>(stdin)
+        };
+        let stdin = match tokio::time::timeout_at(startup_deadline, prompt_delivery).await {
+            Ok(Ok(stdin)) => stdin,
+            Ok(Err(error)) => {
+                return Err(anyhow!("failed to deliver the prompt to the ACP runtime: {error}"));
+            }
+            Err(_) => {
+                let stderr = reap_after_startup_timeout(&mut child, pid, stderr_task).await;
+                return Err(anyhow!(
+                    "acp_startup_timeout: ACP runtime produced no output within {}s of spawn (prompt delivery and first stdout line are both bounded by this deadline); runtime stderr tail: {}",
+                    ACP_RUNTIME_FIRST_OUTPUT_TIMEOUT.as_secs(),
+                    tail_chars(stderr.trim(), ACP_WATCHDOG_STDERR_EXCERPT_BYTES)
+                ));
+            }
+        };
+        let first_line = match await_first_output(
+            &mut stdout_lines,
+            startup_deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await
+        {
+            FirstOutput::Line(line) => Some(line),
+            FirstOutput::Eof => None,
+            FirstOutput::IoError(error) => {
+                return Err(anyhow!("ACP runtime I/O error during startup: {error}"));
+            }
+            FirstOutput::Elapsed => {
+                let stderr = reap_after_startup_timeout(&mut child, pid, stderr_task).await;
+                return Err(anyhow!(
+                    "acp_startup_timeout: ACP runtime produced no output within {}s of spawn (prompt delivery and first stdout line are both bounded by this deadline); runtime stderr tail: {}",
+                    ACP_RUNTIME_FIRST_OUTPUT_TIMEOUT.as_secs(),
+                    tail_chars(stderr.trim(), ACP_WATCHDOG_STDERR_EXCERPT_BYTES)
+                ));
+            }
+        };
+
         let mut collected = Vec::new();
         let mut assistant_text = String::new();
         let mut provider_session_id: Option<String> = None;
         let mut model_access_error: Option<String> = None;
         let mut response: Option<(bool, Option<String>)> = None;
-        while let Some(line) = stdout.next_line().await? {
+        let mut buffered_first = first_line;
+        loop {
+            let line = match buffered_first.take() {
+                Some(line) => line,
+                None => match stdout_lines.next_line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(error) => {
+                        return Err(error).context("reading ACP runtime output");
+                    }
+                },
+            };
             let mut forwarded = line;
             if let Ok(mut event) = serde_json::from_str::<Value>(&forwarded) {
                 if event.get("type").and_then(Value::as_str) == Some("message_update")
@@ -510,6 +667,137 @@ mod tests {
         let mut event = json!({ "type": "agent_end" });
         AcpExecutor::enrich_agent_end(&mut event, "finished");
         assert_eq!(event["messages"][0]["content"][0]["text"], "finished");
+    }
+
+    #[test]
+    fn tail_chars_respects_char_boundaries() {
+        let s = "ääää"; // 2 bytes per char, 8 bytes total
+        assert_eq!(tail_chars(s, 5), "ää");
+        assert_eq!(tail_chars(s, 100), s);
+        assert_eq!(tail_chars("", 10), "");
+    }
+
+    #[tokio::test]
+    async fn first_output_distinguishes_line_eof_elapsed_and_io_error() {
+        // A line arrives before the deadline.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = BufReader::new(reader).lines();
+        writer.write_all(b"hello\n").await.expect("write");
+        match await_first_output(&mut lines, Duration::from_secs(1)).await {
+            FirstOutput::Line(line) => assert_eq!(line, "hello"),
+            other => panic!("expected a line, got {other:?}"),
+        }
+
+        // The stream closes without a line.
+        let (writer, reader) = tokio::io::duplex(64);
+        let mut lines = BufReader::new(reader).lines();
+        drop(writer);
+        assert_eq!(
+            await_first_output(&mut lines, Duration::from_secs(1)).await,
+            FirstOutput::Eof
+        );
+
+        // Nothing arrives before the deadline (writer held open, silent).
+        let (_writer, reader) = tokio::io::duplex(64);
+        let mut lines = BufReader::new(reader).lines();
+        assert_eq!(
+            await_first_output(&mut lines, Duration::from_millis(50)).await,
+            FirstOutput::Elapsed
+        );
+
+        // The read fails.
+        struct ErrReader;
+        impl tokio::io::AsyncRead for ErrReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "fixture read error",
+                )))
+            }
+        }
+        let mut lines = BufReader::new(ErrReader).lines();
+        match await_first_output(&mut lines, Duration::from_secs(1)).await {
+            FirstOutput::IoError(error) => assert!(error.contains("fixture read error")),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn fixture_silent_child() -> (String, Vec<String>) {
+        (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo fixture-stderr-line >&2; exec sleep 120".to_string(),
+            ],
+        )
+    }
+
+    #[cfg(windows)]
+    fn fixture_silent_child() -> (String, Vec<String>) {
+        (
+            "cmd".to_string(),
+            vec![
+                "/c".to_string(),
+                "echo fixture-stderr-line 1>&2 & ping -n 120 127.0.0.1 >nul".to_string(),
+            ],
+        )
+    }
+
+    /// The watchdog cleanup path against a real child that writes one stderr
+    /// line and then stays silent and alive: the reap must be bounded, capture
+    /// the stderr, and leave no child behind.
+    #[tokio::test]
+    async fn startup_watchdog_reaps_a_silent_child_and_captures_stderr() {
+        use tokio::io::AsyncReadExt;
+        let (program, args) = fixture_silent_child();
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().expect("spawn fixture child");
+        let pid = child.id().expect("fixture child pid");
+        let stderr = child.stderr.take().expect("fixture child stderr");
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut output = String::new();
+            let _ = reader.read_to_string(&mut output).await;
+            output
+        });
+        // Let the fixture write its stderr line before the watchdog fires.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = std::time::Instant::now();
+        let captured = reap_after_startup_timeout(&mut child, pid, stderr_task).await;
+        // kill_process_group shells out to taskkill /T, which is slow on some
+        // machines (~20s here); the bound still catches an unbounded reap,
+        // which would wait out the fixture's ~2 minute lifetime.
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "watchdog reap must be bounded, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            captured.contains("fixture-stderr-line"),
+            "stderr tail should be captured, got {captured:?}"
+        );
+        // The child is gone (wait returns its exit status, not a hang).
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("reaped child wait must not hang")
+            .expect("wait io");
+        assert!(!status.success(), "killed fixture child should not exit 0");
     }
 
     #[test]

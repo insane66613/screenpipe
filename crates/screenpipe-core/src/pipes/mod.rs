@@ -1364,6 +1364,136 @@ pub struct PipeRunLog {
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
+    /// ACP-only post-timeout diagnostics (observation wording + sanitized
+    /// lifecycle tail). Absent for non-ACP runs and for runs that did not time
+    /// out, so `stdout`/`stderr` — the inputs to error classification and the
+    /// preset fallback breaker — stay byte-identical to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_diagnostics: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// ACP post-timeout diagnostics
+// ---------------------------------------------------------------------------
+
+/// Bounded, timestamped capture of an ACP run's streamed stdout lines, recorded
+/// in the line-drainer task before the output callback runs. Created only for
+/// ACP runs; the timeout arm snapshots it after the executor future has been
+/// dropped, so a timed-out ACP run is never a silent blank log.
+type AcpDiagnosticsBuffer = Arc<std::sync::Mutex<Vec<(Instant, String)>>>;
+
+const ACP_DIAGNOSTICS_MAX_LINES: usize = 400;
+const ACP_DIAGNOSTICS_MAX_BYTES: usize = 64 * 1024;
+/// Cap for each persisted lifecycle line and for the whole persisted tail.
+const ACP_DIAGNOSTICS_LINE_CAP: usize = 500;
+const ACP_DIAGNOSTICS_TAIL_MAX_BYTES: usize = 4000;
+/// Lifecycle event types safe to persist: no reasoning deltas, no tool
+/// payloads (stricter than success logs, which keep the full raw stream).
+const ACP_DIAGNOSTIC_EVENT_TYPES: &[&str] = &[
+    "acp_status",
+    "acp_ready",
+    "acp_fatal",
+    "acp_model_access_required",
+    "response",
+    "error",
+];
+
+fn new_acp_diagnostics_buffer() -> AcpDiagnosticsBuffer {
+    Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+fn record_acp_diagnostic_line(buffer: &AcpDiagnosticsBuffer, line: &str) {
+    let Ok(mut lines) = buffer.lock() else {
+        return;
+    };
+    lines.push((Instant::now(), line.to_string()));
+    let mut total: usize = lines.iter().map(|(_, l)| l.len()).sum();
+    while (lines.len() > ACP_DIAGNOSTICS_MAX_LINES || total > ACP_DIAGNOSTICS_MAX_BYTES)
+        && lines.len() > 1
+    {
+        let (_, dropped) = lines.remove(0);
+        total = total.saturating_sub(dropped.len());
+    }
+}
+
+/// Char-boundary-safe prefix truncation.
+fn truncate_chars(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Read the bounded runtime-stderr tail the ACP executor maintains in the pipe
+/// directory. Best effort; missing file means no stderr was captured.
+fn read_acp_stderr_tail(pipe_dir: &Path) -> Option<String> {
+    let path = pipe_dir.join(crate::agents::ACP_STDERR_TAIL_FILE);
+    let bytes = std::fs::read(&path).ok()?;
+    let start = bytes.len().saturating_sub(ACP_DIAGNOSTICS_TAIL_MAX_BYTES);
+    Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
+/// Build the persisted post-timeout diagnostics for an ACP run.
+///
+/// Observation wording only — no diagnoses: whether any stdout was observed
+/// before the deadline, how many lines, the last recognized ACP phase, and how
+/// long before the deadline the last line arrived, plus a sanitized tail of
+/// lifecycle events and the runtime's stderr tail.
+fn acp_timeout_diagnostics(buffer: &AcpDiagnosticsBuffer, stderr_tail: Option<&str>) -> String {
+    let lines: Vec<(Instant, String)> = buffer
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let now = Instant::now();
+    let mut out = String::new();
+    if lines.is_empty() {
+        out.push_str("acp diagnostics: no stdout observed before the deadline");
+    } else {
+        let last_phase = lines.iter().rev().find_map(|(_, line)| {
+            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            if value.get("type")?.as_str()? != "acp_status" {
+                return None;
+            }
+            value.get("phase")?.as_str().map(str::to_owned)
+        });
+        let last_age = now.saturating_duration_since(lines.last().expect("nonempty").0);
+        out.push_str(&format!(
+            "acp diagnostics: {} stdout line(s) observed before the deadline; last line {:.1}s before the deadline",
+            lines.len(),
+            last_age.as_secs_f64()
+        ));
+        if let Some(phase) = last_phase {
+            out.push_str(&format!("; last acp_status phase '{phase}'"));
+        }
+        let mut tail = String::new();
+        for (_, line) in lines.iter().rev() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let event_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if !ACP_DIAGNOSTIC_EVENT_TYPES.contains(&event_type) {
+                continue;
+            }
+            let capped = truncate_chars(line, ACP_DIAGNOSTICS_LINE_CAP);
+            if tail.len() + capped.len() + 1 > ACP_DIAGNOSTICS_TAIL_MAX_BYTES {
+                break;
+            }
+            tail = format!("{capped}\n{tail}");
+        }
+        if !tail.is_empty() {
+            out.push_str("; lifecycle tail:\n");
+            out.push_str(tail.trim_end());
+        }
+    }
+    if let Some(stderr) = stderr_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\nruntime stderr tail:\n");
+        out.push_str(truncate_chars(stderr, ACP_DIAGNOSTICS_TAIL_MAX_BYTES));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2815,6 +2945,10 @@ fn executor_error_type(message: &str, cancelled: bool) -> &'static str {
         "cancelled"
     } else if message.starts_with("model_retired:") {
         "model_retired"
+    } else if message.starts_with("acp_startup_timeout:") {
+        // ACP runtime startup watchdog: map to the existing timeout policy
+        // rather than letting a startup wedge classify as a generic crash.
+        "timeout"
     } else {
         "crash"
     }
@@ -3859,6 +3993,7 @@ impl PipeManager {
                             success: e.status == "completed",
                             stdout: e.stdout,
                             stderr: e.stderr,
+                            acp_diagnostics: None,
                         })
                     })
                     .collect();
@@ -4452,6 +4587,10 @@ impl PipeManager {
         let pipe_timeout = config.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
         let mcp_session_access = self.mcp_session_access.clone();
         let stop_requested_for_result = stop_requested.clone();
+        // ACP runs capture streamed lines for post-timeout diagnostics so a
+        // timed-out run never logs as a silent blank. Non-ACP runs create no
+        // buffer and keep byte-identical logs.
+        let acp_diag = (run_agent == "acp").then(new_acp_diagnostics_buffer);
 
         // Spawn the actual execution in a background task
         tokio::spawn(async move {
@@ -4463,8 +4602,12 @@ impl PipeManager {
             let drain_pipe_name = pipe_name.clone();
             let drain_exec_id = exec_id.unwrap_or(0);
             let drain_on_output = on_output.clone();
+            let drain_acp_diag = acp_diag.clone();
             tokio::spawn(async move {
                 while let Some(line) = line_rx.recv().await {
+                    if let Some(ref buf) = drain_acp_diag {
+                        record_acp_diagnostic_line(buf, &line);
+                    }
                     if let Some(ref cb) = drain_on_output {
                         cb(&drain_pipe_name, drain_exec_id, history_enabled, &line);
                     }
@@ -4589,6 +4732,7 @@ impl PipeManager {
                             success: classified.success,
                             stdout: filtered_stdout.clone(),
                             stderr: classified.stderr.clone(),
+                            acp_diagnostics: None,
                         },
                         et,
                     )
@@ -4626,6 +4770,7 @@ impl PipeManager {
                             success: false,
                             stdout: String::new(),
                             stderr: e.to_string(),
+                            acp_diagnostics: None,
                         },
                         Some(error_type.to_string()),
                     )
@@ -4636,6 +4781,19 @@ impl PipeManager {
                         let _ = crate::agents::pi::kill_process_group(real_pid);
                     }
                     run_handle.mark_finished();
+                    // ACP post-timeout diagnostics: snapshot what the run
+                    // observed before the deadline (streamed stdout lines plus
+                    // the runtime stderr tail). stdout/stderr stay
+                    // byte-identical so error classification and the preset
+                    // fallback breaker see unchanged inputs.
+                    let acp_diagnostics = if was_cancelled {
+                        None
+                    } else {
+                        acp_diag.as_ref().map(|buf| {
+                            let stderr_tail = read_acp_stderr_tail(&pipe_dir);
+                            acp_timeout_diagnostics(buf, stderr_tail.as_deref())
+                        })
+                    };
                     let status = if was_cancelled {
                         "cancelled"
                     } else {
@@ -4676,6 +4834,7 @@ impl PipeManager {
                             success: false,
                             stdout: String::new(),
                             stderr: format!("execution timed out after {}s", pipe_timeout),
+                            acp_diagnostics,
                         },
                         Some(error_type),
                     )
@@ -5147,8 +5306,16 @@ impl PipeManager {
             } else {
                 None
             };
+            // ACP runs capture streamed lines for post-timeout diagnostics so a
+            // timed-out run never logs as a silent blank. Non-ACP runs create
+            // no buffer and keep byte-identical logs.
+            let acp_diag = (run_agent == "acp").then(new_acp_diagnostics_buffer);
+            let drain_acp_diag = acp_diag.clone();
             tokio::spawn(async move {
                 while let Some(line) = line_rx.recv().await {
+                    if let Some(ref buf) = drain_acp_diag {
+                        record_acp_diagnostic_line(buf, &line);
+                    }
                     if let Some(ref cb) = drain_on_output {
                         cb(&drain_pipe_name, drain_exec_id, history_enabled, &line);
                     }
@@ -5272,6 +5439,7 @@ impl PipeManager {
                         success: classified.success,
                         stdout: filtered_stdout.clone(),
                         stderr: classified.stderr.clone(),
+                        acp_diagnostics: None,
                     }
                 }
                 Ok(Err(e)) => {
@@ -5305,15 +5473,33 @@ impl PipeManager {
                         success: false,
                         stdout: String::new(),
                         stderr: e.to_string(),
+                        acp_diagnostics: None,
                     }
                 }
                 Err(_elapsed) => {
                     // Timeout — kill the process
                     let cancelled = was_cancelled();
-                    warn!(
-                        "pipe '{}' timed out after {}s, killing process",
-                        name, pipe_timeout
-                    );
+                    // ACP post-timeout diagnostics: snapshot what the run
+                    // observed before the deadline (streamed stdout lines plus
+                    // the runtime stderr tail). stdout/stderr stay
+                    // byte-identical so error classification and the preset
+                    // fallback breaker see unchanged inputs.
+                    let acp_diagnostics = if cancelled {
+                        None
+                    } else {
+                        acp_diag.as_ref().map(|buf| {
+                            let stderr_tail = read_acp_stderr_tail(&pipe_dir);
+                            acp_timeout_diagnostics(buf, stderr_tail.as_deref())
+                        })
+                    };
+                    if let Some(ref diag) = acp_diagnostics {
+                        warn!("pipe '{}' timed out after {}s, killing process; {}", name, pipe_timeout, diag);
+                    } else {
+                        warn!(
+                            "pipe '{}' timed out after {}s, killing process",
+                            name, pipe_timeout
+                        );
+                    }
                     let real_pid = shared_pid_for_kill.load(std::sync::atomic::Ordering::SeqCst);
                     if real_pid != 0 && real_pid != STOP_REQUESTED_PID {
                         let _ = crate::agents::pi::kill_process_group(real_pid);
@@ -5360,6 +5546,7 @@ impl PipeManager {
                         } else {
                             format!("execution timed out after {}s", pipe_timeout)
                         },
+                        acp_diagnostics,
                     }
                 }
             };
@@ -6826,6 +7013,7 @@ impl PipeManager {
                                         success: false,
                                         stdout: String::new(),
                                         stderr: message,
+                                        acp_diagnostics: None,
                                     });
                                     if entry.len() > PIPE_LOG_ACTIVE_KEEP_PER_PIPE {
                                         entry.pop_back();
@@ -7098,6 +7286,11 @@ impl PipeManager {
                     } else {
                         preset_ids.len().min(preset_fallback::MAX_FALLBACK_DEPTH)
                     };
+                    // ACP runs capture streamed lines for post-timeout
+                    // diagnostics so a timed-out run never logs as a silent
+                    // blank. Non-ACP runs create no buffer and keep
+                    // byte-identical logs.
+                    let acp_diag = (run_agent == "acp").then(new_acp_diagnostics_buffer);
 
                     tokio::spawn(async move {
                         // Scheduled pipes wait for the previous one to finish
@@ -7243,8 +7436,12 @@ impl PipeManager {
                         let sched_pipe_name = pipe_name.clone();
                         let sched_exec_id = exec_id.unwrap_or(0);
                         let sched_on_output = on_output.clone();
+                        let sched_acp_diag = acp_diag.clone();
                         tokio::spawn(async move {
                             while let Some(line) = line_rx.recv().await {
+                                if let Some(ref buf) = sched_acp_diag {
+                                    record_acp_diagnostic_line(buf, &line);
+                                }
                                 if let Some(ref cb) = sched_on_output {
                                     cb(&sched_pipe_name, sched_exec_id, history_enabled, &line);
                                 }
@@ -7381,6 +7578,7 @@ impl PipeManager {
                                         success: classified.success,
                                         stdout: filtered_stdout.clone(),
                                         stderr: classified.stderr.clone(),
+                                        acp_diagnostics: None,
                                     },
                                     et,
                                 )
@@ -7417,13 +7615,33 @@ impl PipeManager {
                                         success: false,
                                         stdout: String::new(),
                                         stderr: e.to_string(),
+                                        acp_diagnostics: None,
                                     },
                                     Some(error_type.to_string()),
                                 )
                             }
                             Err(_elapsed) => {
                                 let cancelled = was_cancelled();
-                                warn!("pipe '{}' timed out after {}s", pipe_name, pipe_timeout);
+                                // ACP post-timeout diagnostics: snapshot what
+                                // the run observed before the deadline
+                                // (streamed stdout lines plus the runtime
+                                // stderr tail). stdout/stderr stay
+                                // byte-identical so error classification and
+                                // the preset fallback breaker see unchanged
+                                // inputs.
+                                let acp_diagnostics = if cancelled {
+                                    None
+                                } else {
+                                    acp_diag.as_ref().map(|buf| {
+                                        let stderr_tail = read_acp_stderr_tail(&pipe_dir);
+                                        acp_timeout_diagnostics(buf, stderr_tail.as_deref())
+                                    })
+                                };
+                                if let Some(ref diag) = acp_diagnostics {
+                                    warn!("pipe '{}' timed out after {}s; {}", pipe_name, pipe_timeout, diag);
+                                } else {
+                                    warn!("pipe '{}' timed out after {}s", pipe_name, pipe_timeout);
+                                }
                                 let real_pid =
                                     shared_pid_for_kill.load(std::sync::atomic::Ordering::SeqCst);
                                 if real_pid != 0 && real_pid != STOP_REQUESTED_PID {
@@ -7470,6 +7688,7 @@ impl PipeManager {
                                         } else {
                                             format!("execution timed out after {}s", pipe_timeout)
                                         },
+                                        acp_diagnostics,
                                     },
                                     Some(error_type),
                                 )
@@ -7918,6 +8137,7 @@ impl PipeManager {
                 success: log.success,
                 stdout: String::new(),
                 stderr: log.stderr.clone(),
+                acp_diagnostics: log.acp_diagnostics.clone(),
             },
         );
     }
@@ -9447,6 +9667,80 @@ mod tests {
     use futures::{FutureExt, StreamExt};
     use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn acp_timeout_diagnostics_reports_observations_not_diagnoses() {
+        let buffer = new_acp_diagnostics_buffer();
+
+        // Nothing observed: factual wording, no wedge/mid-turn claims.
+        let diag = acp_timeout_diagnostics(&buffer, None);
+        assert!(diag.contains("no stdout observed before the deadline"));
+        assert!(!diag.contains("wedge"));
+        assert!(!diag.contains("mid-turn"));
+
+        // Output observed: line count, last phase, recency, sanitized tail.
+        record_acp_diagnostic_line(
+            &buffer,
+            r#"{"type":"acp_status","phase":"starting","agentId":"vibe-acp"}"#,
+        );
+        record_acp_diagnostic_line(
+            &buffer,
+            r#"{"type":"acp_status","phase":"connecting","agentId":"vibe-acp"}"#,
+        );
+        record_acp_diagnostic_line(
+            &buffer,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"private reasoning"}}"#,
+        );
+        record_acp_diagnostic_line(
+            &buffer,
+            r#"{"type":"response","command":"prompt","id":"1","success":false,"error":"boom"}"#,
+        );
+        let diag = acp_timeout_diagnostics(&buffer, Some("runtime err line\n"));
+        assert!(diag.contains("4 stdout line(s) observed before the deadline"));
+        assert!(diag.contains("last acp_status phase 'connecting'"));
+        assert!(diag.contains("last line"));
+        assert!(diag.contains("lifecycle tail:"));
+        assert!(diag.contains("acp_status"));
+        assert!(diag.contains("\"response\""));
+        assert!(
+            !diag.contains("private reasoning"),
+            "reasoning deltas must not be persisted: {diag}"
+        );
+        assert!(diag.contains("runtime stderr tail:"));
+        assert!(diag.contains("runtime err line"));
+    }
+
+    #[test]
+    fn acp_diagnostics_buffer_is_bounded() {
+        let buffer = new_acp_diagnostics_buffer();
+        for i in 0..1000 {
+            record_acp_diagnostic_line(&buffer, &format!("line-{i}-{}", "x".repeat(1000)));
+        }
+        let lines = buffer.lock().expect("lock");
+        assert!(lines.len() <= ACP_DIAGNOSTICS_MAX_LINES);
+        let total: usize = lines.iter().map(|(_, l)| l.len()).sum();
+        // The cap drops oldest entries; a single oversized newest line may
+        // alone exceed the byte cap.
+        assert!(total <= ACP_DIAGNOSTICS_MAX_BYTES + 2000);
+    }
+
+    #[test]
+    fn truncate_chars_respects_char_boundaries() {
+        let s = "ääää"; // 2 bytes per char, 8 bytes total
+        assert_eq!(truncate_chars(s, 5), "ää");
+        assert_eq!(truncate_chars(s, 100), s);
+        assert_eq!(truncate_chars("", 10), "");
+    }
+
+    #[test]
+    fn acp_startup_timeout_maps_to_the_existing_timeout_policy() {
+        assert_eq!(
+            executor_error_type("acp_startup_timeout: ACP runtime produced no output within 60s of spawn", false),
+            "timeout"
+        );
+        assert_eq!(executor_error_type("some other crash", false), "crash");
+        assert_eq!(executor_error_type("acp_startup_timeout: x", true), "cancelled");
+    }
 
     #[test]
     fn file_read_failure_diagnostics_exclude_private_tool_content() {
@@ -14303,6 +14597,7 @@ Run the scheduled task.
                     success: false,
                     stdout: "x".repeat(1_000_000),
                     stderr: "boom".to_string(),
+                    acp_diagnostics: None,
                 },
             );
         }

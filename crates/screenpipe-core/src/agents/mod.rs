@@ -36,6 +36,13 @@ pub type SharedPid = Arc<AtomicU32>;
 /// agent subprocess had published its real PID.
 pub const STOP_REQUESTED_PID: u32 = u32::MAX;
 
+/// File (in an ACP run's working directory) where the ACP executor continuously
+/// mirrors the runtime's stderr tail, so the pipe scheduler can snapshot
+/// diagnostics even when the run times out. Defined here (outside the
+/// feature-gated `acp` module) because the pipe runtime references it
+/// unconditionally.
+pub const ACP_STDERR_TAIL_FILE: &str = ".screenpipe-acp-stderr.log";
+
 /// Output produced by an agent run.
 #[derive(Debug, Clone)]
 pub struct AgentOutput {
