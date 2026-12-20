@@ -5,6 +5,8 @@
 import { describe, expect, it } from "vitest";
 import {
   ACP_ADAPTERS,
+  ACP_ADAPTER_FLAGS,
+  SELECTABLE_ACP_ADAPTERS,
   acpAdapterInfo,
   defaultPresetBaseName,
   generatePresetName,
@@ -12,6 +14,20 @@ import {
   presetImageSrc,
   uniquePresetName,
 } from "./preset-appearance";
+
+describe("ACP_ADAPTER_FLAGS", () => {
+  it("is derived from the selectable catalog flags (incl. acp_agent_vibe)", () => {
+    const expected = Array.from(
+      new Set(
+        SELECTABLE_ACP_ADAPTERS.map((a) => a.flag).filter(
+          (f): f is string => !!f,
+        ),
+      ),
+    ).sort();
+    expect([...ACP_ADAPTER_FLAGS].sort()).toEqual(expected);
+    expect(ACP_ADAPTER_FLAGS).toContain("acp_agent_vibe");
+  });
+});
 
 describe("acpAdapterInfo", () => {
   it("resolves curated adapters by id", () => {

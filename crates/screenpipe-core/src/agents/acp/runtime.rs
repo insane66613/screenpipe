@@ -2920,20 +2920,28 @@ fn acp_invalid_params(message: impl Into<String>) -> Error {
 const VIBE_ACP_AGENT_ID: &str = "vibe-acp";
 const MINIMUM_VIBE_ACP_VERSION: (u64, u64, u64) = (3, 2, 2);
 
-/// Parse a semantic version string like "3.2.2" or "v3.2.2" into (major, minor, patch).
-/// Returns None for malformed input. Pre-release/build metadata is ignored for
-/// comparison purposes — a "3.2.2-beta" still satisfies a ">= 3.2.2" floor only
-/// if the numeric triple meets it, which is the conservative reading for a
-/// minimum-version gate.
-fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+/// Parse a semantic version string like "3.2.2" or "v3.2.2" into
+/// (major, minor, patch, has_prerelease). Returns None for malformed input.
+/// Build metadata ("+build.5") is ignored per semver precedence; a pre-release
+/// ("-alpha.1") is syntax-validated and reported via the flag — minimum-version
+/// floors must treat any pre-release as below the floor (semver precedence:
+/// 3.2.2-alpha.1 < 3.2.2), which `semver_at_least` enforces.
+fn parse_semver(version: &str) -> Option<(u64, u64, u64, bool)> {
     let trimmed = version.trim().trim_start_matches('v').trim_start_matches('V');
-    // Strip pre-release/build metadata: "3.2.2-alpha.1+build" -> "3.2.2"
-    let core = trimmed
-        .split(['-', '+'])
-        .next()
-        .unwrap_or(trimmed);
+    // Split off build metadata first; it is ignored for precedence.
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
     let parts: Vec<&str> = core.split('.').collect();
     if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
         return None;
     }
     let major = parts[0].parse::<u64>().ok()?;
@@ -2943,12 +2951,32 @@ fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     } else {
         0
     };
-    Some((major, minor, patch))
+    let has_prerelease = match prerelease {
+        // "3.2.2-" (empty pre-release) is malformed per semver.
+        Some("") => return None,
+        Some(pre) => {
+            let valid = pre.split('.').all(|id| {
+                !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+            if !valid {
+                return None;
+            }
+            true
+        }
+        None => false,
+    };
+    Some((major, minor, patch, has_prerelease))
 }
 
 /// Semantic version comparison: returns true if `version` >= `minimum`.
-fn semver_at_least(version: (u64, u64, u64), minimum: (u64, u64, u64)) -> bool {
-    version >= minimum
+/// Any pre-release fails the floor (fail closed): per semver precedence
+/// 3.2.2-alpha.1 < 3.2.2, and a pre-release does not establish that the
+/// required fix is present.
+fn semver_at_least(version: (u64, u64, u64, bool), minimum: (u64, u64, u64)) -> bool {
+    if version.3 {
+        return false;
+    }
+    (version.0, version.1, version.2) >= minimum
 }
 
 /// Enforce the minimum vibe-acp version floor after the ACP `initialize`
@@ -5922,14 +5950,17 @@ mod tests {
 
     #[test]
     fn vibe_acp_version_floor_parses_semver() {
-        assert_eq!(parse_semver("3.2.2"), Some((3, 2, 2)));
-        assert_eq!(parse_semver("v3.2.2"), Some((3, 2, 2)));
-        assert_eq!(parse_semver("V3.2.2"), Some((3, 2, 2)));
-        assert_eq!(parse_semver("3.2"), Some((3, 2, 0)));
-        assert_eq!(parse_semver("3.2.2-alpha.1"), Some((3, 2, 2)));
-        assert_eq!(parse_semver("3.2.2+build.5"), Some((3, 2, 2)));
-        assert_eq!(parse_semver("  3.2.2  "), Some((3, 2, 2)));
-        assert_eq!(parse_semver("3.2.10"), Some((3, 2, 10)));
+        assert_eq!(parse_semver("3.2.2"), Some((3, 2, 2, false)));
+        assert_eq!(parse_semver("v3.2.2"), Some((3, 2, 2, false)));
+        assert_eq!(parse_semver("V3.2.2"), Some((3, 2, 2, false)));
+        assert_eq!(parse_semver("3.2"), Some((3, 2, 0, false)));
+        // Pre-release is syntax-validated and reported, never silently stripped.
+        assert_eq!(parse_semver("3.2.2-alpha.1"), Some((3, 2, 2, true)));
+        // Build metadata is ignored for precedence.
+        assert_eq!(parse_semver("3.2.2+build.5"), Some((3, 2, 2, false)));
+        assert_eq!(parse_semver("3.2.2-alpha.1+build.5"), Some((3, 2, 2, true)));
+        assert_eq!(parse_semver("  3.2.2  "), Some((3, 2, 2, false)));
+        assert_eq!(parse_semver("3.2.10"), Some((3, 2, 10, false)));
 
         // Malformed inputs.
         assert_eq!(parse_semver(""), None);
@@ -5937,24 +5968,32 @@ mod tests {
         assert_eq!(parse_semver("3.x.2"), None);
         assert_eq!(parse_semver("3.2.2.1"), None);
         assert_eq!(parse_semver("3"), None);
+        // Empty pre-release is invalid semver ("3.2.2-" must not parse as 3.2.2).
+        assert_eq!(parse_semver("3.2.2-"), None);
+        // Invalid identifier characters in the pre-release.
+        assert_eq!(parse_semver("3.2.2-al_pha"), None);
     }
 
     #[test]
     fn vibe_acp_version_floor_comparison() {
         // 3.2.1 < 3.2.2 → reject
-        assert!(!semver_at_least((3, 2, 1), MINIMUM_VIBE_ACP_VERSION));
+        assert!(!semver_at_least((3, 2, 1, false), MINIMUM_VIBE_ACP_VERSION));
         // 3.2.2 >= 3.2.2 → accept
-        assert!(semver_at_least((3, 2, 2), MINIMUM_VIBE_ACP_VERSION));
+        assert!(semver_at_least((3, 2, 2, false), MINIMUM_VIBE_ACP_VERSION));
         // 3.2.10 >= 3.2.2 → accept (semantic, not string compare: "10" > "2")
-        assert!(semver_at_least((3, 2, 10), MINIMUM_VIBE_ACP_VERSION));
+        assert!(semver_at_least((3, 2, 10, false), MINIMUM_VIBE_ACP_VERSION));
         // 3.3.0 >= 3.2.2 → accept
-        assert!(semver_at_least((3, 3, 0), MINIMUM_VIBE_ACP_VERSION));
+        assert!(semver_at_least((3, 3, 0, false), MINIMUM_VIBE_ACP_VERSION));
         // 4.0.0 >= 3.2.2 → accept
-        assert!(semver_at_least((4, 0, 0), MINIMUM_VIBE_ACP_VERSION));
+        assert!(semver_at_least((4, 0, 0, false), MINIMUM_VIBE_ACP_VERSION));
         // 2.9.9 < 3.2.2 → reject
-        assert!(!semver_at_least((2, 9, 9), MINIMUM_VIBE_ACP_VERSION));
+        assert!(!semver_at_least((2, 9, 9, false), MINIMUM_VIBE_ACP_VERSION));
         // 3.1.9 < 3.2.2 → reject
-        assert!(!semver_at_least((3, 1, 9), MINIMUM_VIBE_ACP_VERSION));
+        assert!(!semver_at_least((3, 1, 9, false), MINIMUM_VIBE_ACP_VERSION));
+        // Pre-releases never satisfy the floor, even of the exact minimum or a
+        // higher triple (fail closed; semver precedence: 3.2.2-alpha.1 < 3.2.2).
+        assert!(!semver_at_least((3, 2, 2, true), MINIMUM_VIBE_ACP_VERSION));
+        assert!(!semver_at_least((3, 3, 0, true), MINIMUM_VIBE_ACP_VERSION));
     }
 
     fn make_initialize_response(version: Option<&str>) -> InitializeResponse {
@@ -5967,7 +6006,7 @@ mod tests {
 
     #[test]
     fn vibe_acp_version_floor_accepts_3_2_2_and_above() {
-        for version in ["3.2.2", "3.2.10", "3.3.0", "4.0.0", "v3.2.2"] {
+        for version in ["3.2.2", "3.2.10", "3.3.0", "4.0.0", "v3.2.2", "3.2.2+build.5"] {
             let init = make_initialize_response(Some(version));
             assert!(
                 check_vibe_acp_version_floor("vibe-acp", &init).is_ok(),
@@ -5978,7 +6017,12 @@ mod tests {
 
     #[test]
     fn vibe_acp_version_floor_rejects_below_3_2_2() {
-        for version in ["3.2.1", "3.1.0", "2.0.0", "3.2"] {
+        // Includes pre-releases and malformed suffixes: per semver precedence
+        // 3.2.2-alpha.1 < 3.2.2, and "3.2.2-" is not a valid version at all —
+        // both must fail closed, never pass as 3.2.2.
+        for version in [
+            "3.2.1", "3.1.0", "2.0.0", "3.2", "3.2.2-alpha.1", "3.2.2-beta", "3.2.2-",
+        ] {
             let init = make_initialize_response(Some(version));
             let result = check_vibe_acp_version_floor("vibe-acp", &init);
             assert!(
@@ -5991,6 +6035,32 @@ mod tests {
                 "rejection for {version} must include upgrade instructions, got: {error_msg}"
             );
         }
+    }
+
+    #[test]
+    fn vibe_acp_catalog_entry_omits_sensitive_keys() {
+        // Raw-JSON assertion (not just deserialized fields): the vibe-acp entry
+        // must not carry login/installer/httpMcp/cloudRouting at all — an
+        // unknown installer.kind can make the loader fall back to an empty
+        // catalog, and login would route to the stdio-disconnecting CLI path.
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../assets/acp/agents.json"))
+                .expect("agents.json must parse");
+        let entry = raw
+            .as_array()
+            .expect("catalog must be an array")
+            .iter()
+            .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(VIBE_ACP_AGENT_ID))
+            .expect("vibe-acp catalog entry must exist");
+        for key in ["login", "installer", "httpMcp", "cloudRouting"] {
+            assert!(
+                entry.get(key).is_none(),
+                "vibe-acp entry must not contain `{key}`"
+            );
+        }
+        assert_eq!(entry["launch"]["kind"], "binary");
+        assert_eq!(entry["launch"]["command"], "vibe-acp");
+        assert_eq!(entry["flag"], "acp_agent_vibe");
     }
 
     #[test]
