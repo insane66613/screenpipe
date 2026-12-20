@@ -26,6 +26,10 @@ fn read_provider(base: &Path) -> Result<ResolvedPreset> {
         Some(mode) if mode.starts_with("preset:") && !mode[7..].trim().is_empty() => {
             let preset = resolve_exact_preset(&base.join("pipes"), &mode[7..])
                 .context("Your Workflows AI preset is unavailable. Choose an AI preset again.")?;
+            // "acp" resolves through resolve_exact_preset with executor "acp" and
+            // executor_config = acpAgent, which the pipe scheduler and Pi runtime
+            // already consume — the frontend offers ACP presets in Workflows
+            // (lib/workflows/model-provider.ts), so the server-side gate must match.
             if preset.model.trim().is_empty()
                 || !matches!(
                     preset.provider.as_deref(),
@@ -37,6 +41,7 @@ fn read_provider(base: &Path) -> Result<ResolvedPreset> {
                             | "mistral"
                             | "custom"
                             | "ollama"
+                            | "acp"
                     )
                 )
             {
@@ -111,6 +116,43 @@ mod tests {
         assert!(
             !store.exists(),
             "exact selection must not recreate cloud presets"
+        );
+    }
+
+    #[test]
+    fn accepts_saved_acp_preset_and_still_rejects_unknown_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("workflows-model.json"),
+            r#"{"mode":"preset:vibe"}"#,
+        )
+        .unwrap();
+        let store = dir.path().join("store.bin");
+        // ACP preset: resolve_exact_preset maps provider "acp" to executor "acp"
+        // with executor_config = acpAgent; the allowlist must admit it.
+        std::fs::write(&store, r#"{"settings":{"aiPresets":[
+            {"id":"vibe","provider":"acp","model":"vibe-acp","acpAgent":{"id":"vibe-acp","config":{}}}
+        ]}}"#).unwrap();
+        let preset = read_provider(dir.path()).unwrap();
+        assert_eq!(preset.provider.as_deref(), Some("acp"));
+        assert_eq!(preset.executor.as_deref(), Some("acp"));
+        assert_eq!(preset.model, "vibe-acp");
+        assert_eq!(
+            preset.executor_config.as_ref().and_then(|c| c.get("id")).and_then(|v| v.as_str()),
+            Some("vibe-acp")
+        );
+
+        // Negative case that reaches the allowlist: a preset whose provider does
+        // not map to a known pipe provider resolves with provider None (resolve
+        // keeps the non-empty model), so the provider check — not the model
+        // check — is what must reject it.
+        std::fs::write(&store, r#"{"settings":{"aiPresets":[
+            {"id":"vibe","provider":"bogus","model":"some-model"}
+        ]}}"#).unwrap();
+        let err = read_provider(dir.path()).err().unwrap();
+        assert!(
+            err.to_string().contains("unsupported"),
+            "unknown provider must still bail as unsupported, got: {err:#}"
         );
     }
 }
