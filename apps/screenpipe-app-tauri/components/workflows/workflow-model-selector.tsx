@@ -1,12 +1,17 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { AIPresetsSelector } from "@/components/rewind/ai-presets-selector";
 import { workflowModelPreference } from "@/lib/workflows/model-choice";
 import { supportsWorkflowPreset } from "@/lib/workflows/model-provider";
 import { useManagedPolicy } from "@/lib/hooks/use-managed-policy";
+import {
+  useAcpRolloutEnabled,
+  useSelectableAcpAdapters,
+} from "@/lib/acp-rollout";
+import type { AIPreset } from "@/lib/utils/tauri";
 import type {
   WorkflowModelMode,
   WorkflowModelPreference,
@@ -24,6 +29,26 @@ export function WorkflowModelSelector({
   const cloudAllowed =
     !isManagedDeployment ||
     policy.aiPresetPolicy?.allow_screenpipe_cloud !== false;
+  // ACP presets are offered behind the same rollout gates as chat: the
+  // top-level flag hides all of them when off, and per-agent flags hide an
+  // adapter as a new choice. The exception is the exact saved workflow preset
+  // (currentPresetId), which stays visible and resolvable even when its
+  // adapter's flag is off — other presets on the same adapter do not.
+  const acpEnabled = useAcpRolloutEnabled();
+  const selectableAdapters = useSelectableAcpAdapters();
+  const currentPresetId = mode?.startsWith("preset:") ? mode.slice(7) : null;
+  const presetFilter = useCallback(
+    (preset: AIPreset) => {
+      if (!supportsWorkflowPreset(preset)) return false;
+      if (preset.provider !== "acp") return true;
+      if (!acpEnabled) return false;
+      if (preset.id === currentPresetId) return true;
+      return selectableAdapters.some(
+        (adapter) => adapter.id === preset.acpAgent?.id,
+      );
+    },
+    [acpEnabled, selectableAdapters, currentPresetId],
+  );
   useEffect(() => {
     let active = true;
     const refresh = () => {
@@ -73,8 +98,9 @@ export function WorkflowModelSelector({
         allowAgentPresets={false}
         shortcutKey=""
         disabled={busy}
-        presetFilter={supportsWorkflowPreset}
-        controlledPresetId={mode?.startsWith("preset:") ? mode.slice(7) : null}
+        presetFilter={presetFilter}
+        hidePresetActions={(preset) => preset.provider === "acp"}
+        controlledPresetId={currentPresetId}
         selectionLabel={
           busy ? (
             "Saving…"
@@ -90,7 +116,7 @@ export function WorkflowModelSelector({
           ) : undefined
         }
         onControlledSelect={(preset) => {
-          if (preset && supportsWorkflowPreset(preset))
+          if (preset && presetFilter(preset))
             void choose(`preset:${preset.id}`);
           else
             setError(

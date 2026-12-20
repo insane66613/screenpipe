@@ -46,6 +46,8 @@ const ACP_ENTRY_POINTS = [
   "components/rewind/ai-presets-selector.tsx",
   // Meeting summary model picker: offers ACP presets for the summary pipe.
   "components/meeting-notes/note-view.tsx",
+  // Workflows model picker: offers saved ACP presets as workflow models.
+  "components/workflows/workflow-model-selector.tsx",
 ];
 
 describe("ACP rollout gate covers every entry point", () => {

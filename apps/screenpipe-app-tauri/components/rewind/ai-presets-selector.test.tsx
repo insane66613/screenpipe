@@ -726,3 +726,50 @@ describe("Workflows model selection", () => {
     expect(screen.getByRole("combobox", { name: "Workflows AI" })).toHaveTextContent("Intelligent");
   });
 });
+
+describe("AIPresetsSelector hidePresetActions", () => {
+  const agentPreset: AIPreset = {
+    ...originalPreset,
+    id: "cursor",
+    provider: "acp",
+    model: "cursor",
+    acpAgent: { id: "cursor" },
+    defaultPreset: false,
+  } as AIPreset;
+
+  beforeEach(() => {
+    mocks.settings.current = {
+      aiPresets: [originalPreset, agentPreset],
+      user: { token: "test-token" },
+    };
+    mocks.settings.listeners.clear();
+    mocks.updateSettings.mockClear();
+    mocks.acpEnabled.current = true;
+  });
+
+  it("keeps edit and duplicate row actions by default (chat unchanged)", () => {
+    render(<AIPresetsSelector compact showModelOnly />);
+
+    fireEvent.click(screen.getByRole("combobox"));
+
+    expect(screen.getByRole("button", { name: "Edit cursor" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Duplicate cursor" })).toBeInTheDocument();
+  });
+
+  it("hides row actions only for presets matching the surface filter", () => {
+    render(
+      <AIPresetsSelector
+        compact
+        showModelOnly
+        hidePresetActions={(preset) => preset.provider === "acp"}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("combobox"));
+
+    expect(screen.queryByRole("button", { name: "Edit cursor" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Duplicate cursor" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit original" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Duplicate original" })).toBeInTheDocument();
+  });
+});

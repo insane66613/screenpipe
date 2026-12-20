@@ -1,13 +1,27 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
 import {render,waitFor,screen,cleanup} from "@testing-library/react";
-import {expect,it,vi,afterEach} from "vitest";
+import {expect,it,vi,afterEach,beforeEach} from "vitest";
 const captured=vi.hoisted(()=>({props:null as any}));
+const pref=vi.hoisted(()=>({mode:"intelligent" as string,save:vi.fn()}));
+const acp=vi.hoisted(()=>({enabled:false,adapters:[] as Array<{id:string}>}));
 vi.mock("@/components/rewind/ai-presets-selector",()=>({AIPresetsSelector:(props:any)=>{captured.props=props;return <button>{props.selectionLabel}</button>}}));
-vi.mock("@/lib/workflows/model-choice",()=>({workflowModelPreference:{load:async()=>"intelligent",save:vi.fn()}}));
+vi.mock("@/lib/workflows/model-choice",()=>({workflowModelPreference:{load:async()=>pref.mode,save:pref.save}}));
 vi.mock("@/lib/hooks/use-managed-policy",()=>({useManagedPolicy:()=>({isManagedDeployment:false,policy:{}})}));
+vi.mock("@/lib/acp-rollout",()=>({
+  useAcpRolloutEnabled:()=>acp.enabled,
+  useSelectableAcpAdapters:()=>acp.adapters,
+}));
 import {WorkflowModelSelector} from "./workflow-model-selector";
 afterEach(cleanup);
+beforeEach(()=>{
+  pref.mode="intelligent";
+  pref.save.mockClear();
+  acp.enabled=false;
+  acp.adapters=[];
+  captured.props=null;
+});
+const vibePreset=(id:string)=>({id,provider:"acp",model:"vibe-acp",acpAgent:{id:"vibe-acp"}});
 it("offers Intelligent and custom presets without Private",async()=>{
  render(<WorkflowModelSelector/>);
  await waitFor(()=>expect(captured.props.builtinOptions.map((o:any)=>o.id)).toEqual(["workflow-intelligent"]));
@@ -18,4 +32,33 @@ it("labels a legacy saved Private selection as retired without saving a replacem
  const save=vi.fn();render(<WorkflowModelSelector preference={{load:async()=>"private",save}}/>);
  await waitFor(()=>expect(screen.getByRole("button")).toHaveTextContent("Private (retired)"));
  expect(save).not.toHaveBeenCalled();
+});
+it("offers an ACP preset when the rollout is on and its adapter is selectable",async()=>{
+ acp.enabled=true;
+ acp.adapters=[{id:"vibe-acp"}];
+ render(<WorkflowModelSelector/>);
+ await waitFor(()=>expect(captured.props.presetFilter).toBeDefined());
+ expect(captured.props.presetFilter(vibePreset("vibe"))).toBe(true);
+});
+it("hides ACP presets while the rollout gate is off",async()=>{
+ acp.enabled=false;
+ acp.adapters=[{id:"vibe-acp"}];
+ render(<WorkflowModelSelector/>);
+ await waitFor(()=>expect(captured.props.presetFilter).toBeDefined());
+ expect(captured.props.presetFilter(vibePreset("vibe"))).toBe(false);
+});
+it("keeps only the exact saved ACP preset visible when its adapter flag is off",async()=>{
+ acp.enabled=true;
+ acp.adapters=[{id:"pi-acp"}]; // vibe-acp's per-agent flag is off
+ pref.mode="preset:saved-vibe";
+ render(<WorkflowModelSelector/>);
+ await waitFor(()=>expect(captured.props.controlledPresetId).toBe("saved-vibe"));
+ expect(captured.props.presetFilter(vibePreset("saved-vibe"))).toBe(true);
+ expect(captured.props.presetFilter(vibePreset("other-vibe"))).toBe(false);
+});
+it("hides ACP preset row actions but keeps them for model presets",async()=>{
+ render(<WorkflowModelSelector/>);
+ await waitFor(()=>expect(captured.props.hidePresetActions).toBeDefined());
+ expect(captured.props.hidePresetActions({id:"v",provider:"acp"})).toBe(true);
+ expect(captured.props.hidePresetActions({id:"c",provider:"custom"})).toBe(false);
 });

@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { AIPreset, PiProviderConfig } from "@/lib/utils/tauri";
 const store = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock("@/lib/hooks/use-settings", () => ({ getStore: async () => store }));
-import { resolveWorkflowProvider } from "./model-provider";
+import { resolveWorkflowProvider, supportsWorkflowPreset } from "./model-provider";
 const base = {
   provider: "screenpipe-cloud",
   model: "auto",
@@ -58,11 +58,82 @@ it("does not use the chat default or cloud when the saved preset is deleted", as
     resolveWorkflowProvider("preset:Clinic model", base),
   ).rejects.toThrow("missing or unsupported");
 });
-it("rejects external agents instead of treating their name as a hosted model", async () => {
+it("rejects an ACP preset with no agent config", async () => {
   store.get.mockResolvedValue({ aiPresets: [{ ...custom, provider: "acp" }] });
   await expect(
     resolveWorkflowProvider("preset:Clinic model", base),
   ).rejects.toThrow("missing or unsupported");
+});
+it("routes an ACP preset through Pi's ACP backend", async () => {
+  const vibe = {
+    ...custom,
+    provider: "acp",
+    model: "vibe-acp",
+    acpAgent: { id: "vibe-acp" },
+  } as AIPreset;
+  store.get.mockResolvedValue({ aiPresets: [vibe] });
+  expect(
+    await resolveWorkflowProvider("preset:Clinic model", base),
+  ).toMatchObject({
+    backend: "acp",
+    acpAgent: { id: "vibe-acp" },
+    provider: "acp",
+    model: "vibe-acp",
+    url: "",
+    apiKey: null,
+    allowedTools: ["read"],
+    maxContextChars: 64000,
+    maxTokens: 2000,
+    systemPrompt: "Workflow rules\n\nPrefer concise answers",
+  });
+});
+it("falls back to the adapter id when an ACP preset has no model", async () => {
+  store.get.mockResolvedValue({
+    aiPresets: [
+      {
+        ...custom,
+        provider: "acp",
+        model: "",
+        acpAgent: { id: "vibe-acp" },
+      } as AIPreset,
+    ],
+  });
+  expect(
+    await resolveWorkflowProvider("preset:Clinic model", base),
+  ).toMatchObject({ backend: "acp", model: "vibe-acp" });
+});
+it("rejects an ACP preset whose adapter is not in the catalog", async () => {
+  store.get.mockResolvedValue({
+    aiPresets: [
+      {
+        ...custom,
+        provider: "acp",
+        model: "vibe-acp",
+        acpAgent: { id: "not-a-real-agent" },
+      } as AIPreset,
+    ],
+  });
+  await expect(
+    resolveWorkflowProvider("preset:Clinic model", base),
+  ).rejects.toThrow("missing or unsupported");
+});
+it("accepts ACP presets in supportsWorkflowPreset and still excludes retired hosted presets", () => {
+  expect(
+    supportsWorkflowPreset({
+      ...custom,
+      provider: "acp",
+      model: "vibe-acp",
+      acpAgent: { id: "vibe-acp" },
+    } as AIPreset),
+  ).toBe(true);
+  expect(supportsWorkflowPreset(custom)).toBe(true);
+  expect(
+    supportsWorkflowPreset({
+      ...custom,
+      provider: "screenpipe-cloud",
+      model: "glm-5.3-flash-reap50-iq3m",
+    }),
+  ).toBe(false);
 });
 it("clears custom credentials when switching back to a built-in choice", async () => {
   expect(

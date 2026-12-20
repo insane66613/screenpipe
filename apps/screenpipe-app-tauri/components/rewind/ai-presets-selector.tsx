@@ -1387,6 +1387,11 @@ interface AIPresetsSelectorProps {
   onOpenChange?: (open: boolean) => void;
   /** Optional controls that belong with model selection in the same popover. */
   popoverFooter?: ReactNode;
+  /** Hide the row edit/duplicate actions for presets matching this filter.
+   *  For surfaces that offer a preset without letting the user mutate it
+   *  there (Workflows offers ACP presets as models but edits them in
+   *  Settings). Defaults to showing the actions, so chat is unchanged. */
+  hidePresetActions?: (preset: AIPreset) => boolean;
 }
 
 export const AIPresetDialog = ({
@@ -1499,6 +1504,7 @@ export const AIPresetsSelector = ({
   providerIconOnly = false,
   onOpenChange,
   popoverFooter,
+  hidePresetActions,
 }: AIPresetsSelectorProps) => {
 
   const ui = useGT();
@@ -2284,7 +2290,7 @@ export const AIPresetsSelector = ({
                             </span>
                           </div>
                           <div className="flex items-center gap-1">
-                            {canManageEmployeePresets && !isEnterpriseManagedPreset(preset) && (
+                            {canManageEmployeePresets && !isEnterpriseManagedPreset(preset) && !hidePresetActions?.(preset) && (
                               <>
                                 <Button
                                   variant="ghost"
