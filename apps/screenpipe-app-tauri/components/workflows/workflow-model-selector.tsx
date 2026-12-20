@@ -30,10 +30,10 @@ export function WorkflowModelSelector({
     !isManagedDeployment ||
     policy.aiPresetPolicy?.allow_screenpipe_cloud !== false;
   // ACP presets are offered behind the same rollout gates as chat: the
-  // top-level flag hides all of them when off, and per-agent flags hide an
-  // adapter as a new choice. The exception is the exact saved workflow preset
-  // (currentPresetId), which stays visible and resolvable even when its
-  // adapter's flag is off — other presets on the same adapter do not.
+  // top-level flag and the per-agent flags hide an adapter as a NEW choice.
+  // They never hide a workflow's already-saved ACP preset (currentPresetId) —
+  // that preset stays visible and resolvable with every flag off, so a
+  // flag-off rollout cannot strand a saved workflow. Only new picks are gated.
   const acpEnabled = useAcpRolloutEnabled();
   const selectableAdapters = useSelectableAcpAdapters();
   const currentPresetId = mode?.startsWith("preset:") ? mode.slice(7) : null;
@@ -41,8 +41,11 @@ export function WorkflowModelSelector({
     (preset: AIPreset) => {
       if (!supportsWorkflowPreset(preset)) return false;
       if (preset.provider !== "acp") return true;
-      if (!acpEnabled) return false;
+      // Saved-preset exception, deliberately checked BEFORE both rollout
+      // gates: the flags gate offering an ACP preset as a new choice, never
+      // the exact preset this workflow already has saved.
       if (preset.id === currentPresetId) return true;
+      if (!acpEnabled) return false;
       return selectableAdapters.some(
         (adapter) => adapter.id === preset.acpAgent?.id,
       );

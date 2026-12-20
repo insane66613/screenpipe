@@ -64,16 +64,23 @@ it("rejects an ACP preset with no agent config", async () => {
     resolveWorkflowProvider("preset:Clinic model", base),
   ).rejects.toThrow("missing or unsupported");
 });
-it("routes an ACP preset through Pi's ACP backend", async () => {
+it("routes the saved mistral vibe ACP preset through Pi's ACP backend, with no rollout flag consulted", async () => {
+  // The saved preset carries the catalog's auto-generated name ("mistral
+  // vibe" for vibe-acp). resolveWorkflowProvider lives in a module that
+  // imports no PostHog/rollout code, so this mapping holds with every flag
+  // off — the flags gate only NEW picker choices (workflow-model-selector's
+  // presetFilter), never resolution of an already-saved preset. This test
+  // locks the mapping; it does not by itself prove flags are never consulted.
   const vibe = {
     ...custom,
+    id: "mistral vibe",
     provider: "acp",
     model: "vibe-acp",
     acpAgent: { id: "vibe-acp" },
   } as AIPreset;
   store.get.mockResolvedValue({ aiPresets: [vibe] });
   expect(
-    await resolveWorkflowProvider("preset:Clinic model", base),
+    await resolveWorkflowProvider("preset:mistral vibe", base),
   ).toMatchObject({
     backend: "acp",
     acpAgent: { id: "vibe-acp" },

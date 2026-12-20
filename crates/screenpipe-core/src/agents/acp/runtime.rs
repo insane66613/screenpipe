@@ -5301,6 +5301,71 @@ async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+/// Newline-delimited JSON-RPC transport over a spawned adapter's stdio, plus
+/// the explicit stdout-EOF signal the supervisor selects on: the ACP SDK's
+/// protocol future does not resolve on a bare transport EOF, so a wedged
+/// adapter that closes stdout without exiting would hang every in-flight
+/// request forever without it. Non-JSON lines on the adapter's stdout are
+/// dropped loudly instead of being fed to the parser, and over-cap lines are
+/// truncated rather than buffered without bound.
+///
+/// Extracted from `run_from_env_with_observer` (pure code motion, no behavior
+/// change) so the subprocess protocol smoke test exercises the exact
+/// production framing rather than a test-only copy.
+fn agent_stdio_transport(
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+) -> (
+    impl agent_client_protocol::ConnectTo<Client>,
+    oneshot::Receiver<()>,
+) {
+    let (stdout_eof_tx, stdout_eof_rx) = oneshot::channel::<()>();
+    let incoming = futures::stream::unfold(
+        (tokio::io::BufReader::new(stdout), Some(stdout_eof_tx)),
+        |(mut reader, mut eof_tx)| async move {
+            loop {
+                match read_capped_line(&mut reader, ACP_STDOUT_LINE_CAP).await {
+                    Ok(Some((line, truncated))) => {
+                        // A line over the cap can't be a well-formed frame we
+                        // want to buffer; it was truncated, so drop it loudly
+                        // instead of feeding a mangled body to the parser.
+                        if truncated {
+                            eprintln!(
+                                "[acp-runtime] dropped oversized agent stdout line (> {} bytes)",
+                                ACP_STDOUT_LINE_CAP
+                            );
+                            continue;
+                        }
+                        if serde_json::from_str::<agent_client_protocol::RawJsonRpcMessage>(&line)
+                            .is_ok()
+                        {
+                            return Some((Ok(line), (reader, eof_tx)));
+                        }
+                        eprintln!(
+                            "[acp-runtime] ignored non-JSON agent stdout: {}",
+                            line.chars().take(300).collect::<String>()
+                        );
+                    }
+                    Ok(None) => {
+                        if let Some(eof_tx) = eof_tx.take() {
+                            let _ = eof_tx.send(());
+                        }
+                        return None;
+                    }
+                    Err(error) => return Some((Err(error), (reader, eof_tx))),
+                }
+            }
+        },
+    );
+    let outgoing = futures::sink::unfold(stdin, |mut stdin, line: String| async move {
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok::<_, std::io::Error>(stdin)
+    });
+    (Lines::new(outgoing, incoming), stdout_eof_rx)
+}
+
 pub(super) async fn run_from_env_with_observer(
     observer: Arc<dyn ProviderSessionObserver>,
 ) -> Result<(), String> {
@@ -5423,54 +5488,7 @@ pub(super) async fn run_from_env_with_observer(
         }
     });
 
-    // Explicit EOF signal: the ACP SDK's protocol future does not resolve on a
-    // bare transport EOF, so a wedged adapter that closes stdout without
-    // exiting would hang every in-flight request forever without this.
-    let (stdout_eof_tx, mut stdout_eof_rx) = oneshot::channel::<()>();
-    let incoming = futures::stream::unfold(
-        (tokio::io::BufReader::new(stdout), Some(stdout_eof_tx)),
-        |(mut reader, mut eof_tx)| async move {
-            loop {
-                match read_capped_line(&mut reader, ACP_STDOUT_LINE_CAP).await {
-                    Ok(Some((line, truncated))) => {
-                        // A line over the cap can't be a well-formed frame we
-                        // want to buffer; it was truncated, so drop it loudly
-                        // instead of feeding a mangled body to the parser.
-                        if truncated {
-                            eprintln!(
-                                "[acp-runtime] dropped oversized agent stdout line (> {} bytes)",
-                                ACP_STDOUT_LINE_CAP
-                            );
-                            continue;
-                        }
-                        if serde_json::from_str::<agent_client_protocol::RawJsonRpcMessage>(&line)
-                            .is_ok()
-                        {
-                            return Some((Ok(line), (reader, eof_tx)));
-                        }
-                        eprintln!(
-                            "[acp-runtime] ignored non-JSON agent stdout: {}",
-                            line.chars().take(300).collect::<String>()
-                        );
-                    }
-                    Ok(None) => {
-                        if let Some(eof_tx) = eof_tx.take() {
-                            let _ = eof_tx.send(());
-                        }
-                        return None;
-                    }
-                    Err(error) => return Some((Err(error), (reader, eof_tx))),
-                }
-            }
-        },
-    );
-    let outgoing = futures::sink::unfold(stdin, |mut stdin, line: String| async move {
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        Ok::<_, std::io::Error>(stdin)
-    });
-    let transport = Lines::new(outgoing, incoming);
+    let (transport, mut stdout_eof_rx) = agent_stdio_transport(stdin, stdout);
     // Fused so the EOF arm below can safely poll it even if it already
     // completed in a race (a fused finished future parks instead of panicking).
     let protocol = futures::FutureExt::fuse(run_protocol(
@@ -5549,7 +5567,10 @@ pub(super) async fn run_from_env_with_observer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{AgentCapabilities, ContentChunk, SessionUpdate};
+    use agent_client_protocol::schema::v1::{
+        AgentCapabilities, ContentChunk, PromptResponse, SessionUpdate, ToolCall, ToolCallContent,
+        ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
     use agent_client_protocol::Channel;
 
     #[cfg(windows)]
@@ -6760,6 +6781,397 @@ mod tests {
 
     fn events_of_type<'a>(events: &'a [Value], ty: &str) -> Vec<&'a Value> {
         events.iter().filter(|e| e["type"] == json!(ty)).collect()
+    }
+
+    // ------------------------------------------------------------------
+    // Subprocess protocol smoke test: a real spawned stub ACP adapter
+    // ------------------------------------------------------------------
+    // These tests re-execute this test binary as a stub ACP adapter that
+    // speaks the protocol over its own stdin/stdout, then drive the REAL
+    // `run_protocol` client over the REAL production stdio framing
+    // (`agent_stdio_transport`). They prove the subprocess protocol path:
+    // process spawn, newline-JSON framing (including skipping non-JSON
+    // noise), the ACP handshake, the vibe-acp version floor, session/new,
+    // and a prompt whose tool-call notifications and text complete.
+    //
+    // They do NOT prove: `RuntimeConfig::from_env` env parsing, the Windows
+    // Job / process-tree containment wrapper or the exit/EOF select arms of
+    // `run_from_env_with_observer` (covered by their own tests), Pi's
+    // backend dispatch, or real third-party adapter behavior. The stub emits
+    // tool-call NOTIFICATIONS; no tool actually executes.
+
+    /// Env var that turns a re-executed test binary into the stub adapter.
+    const STUB_AGENT_ENV: &str = "SCREENPIPE_ACP_STUB_AGENT";
+    /// Env var carrying the agentInfo version the stub reports at initialize.
+    const STUB_VERSION_ENV: &str = "SCREENPIPE_ACP_STUB_VERSION";
+    /// Unique payload the stub's completed tool-call update carries, so the
+    /// test can distinguish a real completion from fallback cleanup.
+    const STUB_TOOL_RESULT: &str = "stub-tool-result-7f3a";
+    const STUB_SESSION_ID: &str = "stub-session";
+    const STUB_ANSWER_TEXT: &str = "stub answer text";
+
+    /// Stub adapter entry point. Runs as a no-op in the ordinary test suite;
+    /// when this binary is re-executed with `STUB_AGENT_ENV=1` (see
+    /// `spawn_stub_adapter`) it speaks just enough ACP on stdio to complete a
+    /// handshake and one prompt.
+    #[tokio::test]
+    async fn acp_stub_agent_stdio() {
+        if std::env::var(STUB_AGENT_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        run_stub_agent_stdio().await;
+    }
+
+    async fn run_stub_agent_stdio() {
+        let version =
+            std::env::var(STUB_VERSION_ENV).unwrap_or_else(|_| "3.2.2".to_string());
+        // Deterministic non-JSON noise before the first protocol frame: the
+        // production transport must skip it, not choke on it. (libtest's own
+        // banner is also non-JSON and skipped the same way.)
+        {
+            let mut stdout = tokio::io::stdout();
+            let _ = stdout
+                .write_all(b"stub-acp noise line (deliberately not JSON)\n")
+                .await;
+            let _ = stdout.flush().await;
+        }
+        let agent = Agent.builder()
+            .name("stub-acp")
+            .on_receive_request(
+                async move |initialize: InitializeRequest, responder, _connection| {
+                    eprintln!("[stub] initialize");
+                    responder.respond(
+                        InitializeResponse::new(initialize.protocol_version).agent_info(
+                            Implementation::new("stub-acp", version.clone()),
+                        ),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_request: NewSessionRequest, responder, _connection| {
+                    eprintln!("[stub] session/new");
+                    responder.respond(NewSessionResponse::new(STUB_SESSION_ID))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: PromptRequest, responder, connection| {
+                    eprintln!("[stub] session/prompt");
+                    let session_id = request.session_id.clone();
+                    // Tool-call notifications only — no tool actually runs.
+                    connection.send_notification(SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCall(
+                            ToolCall::new("call-1", "Search screenpipe")
+                                .kind(ToolKind::Search)
+                                .status(ToolCallStatus::InProgress)
+                                .raw_input(json!({ "query": "notes" })),
+                        ),
+                    ))?;
+                    connection.send_notification(SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                            "call-1",
+                            ToolCallUpdateFields::new()
+                                .status(ToolCallStatus::Completed)
+                                .content(vec![ToolCallContent::from(ContentBlock::Text(
+                                    TextContent::new(STUB_TOOL_RESULT),
+                                ))]),
+                        )),
+                    ))?;
+                    connection.send_notification(SessionNotification::new(
+                        session_id,
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new(STUB_ANSWER_TEXT),
+                        ))),
+                    ))?;
+                    responder.respond(PromptResponse::new(StopReason::EndTurn))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_cancel: CancelNotification, _connection| {
+                    eprintln!("[stub] session/cancel");
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            );
+        // Agent-side stdio transport: same newline-JSON framing as the
+        // parent, opposite direction.
+        let outgoing = futures::sink::unfold(
+            tokio::io::stdout(),
+            |mut stdout, line: String| async move {
+                stdout.write_all(line.as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+                Ok::<_, std::io::Error>(stdout)
+            },
+        );
+        let incoming = futures::stream::unfold(
+            tokio::io::BufReader::new(tokio::io::stdin()),
+            |mut reader| async move {
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => {
+                        // A real adapter exits when its client closes stdin.
+                        // The ACP SDK's protocol future does not resolve on a
+                        // bare transport EOF, so the stub exits explicitly
+                        // instead of hanging until killed.
+                        eprintln!("[stub] stdin EOF, exiting");
+                        std::process::exit(0);
+                    }
+                    Ok(_) => Some((Ok(line), reader)),
+                    Err(error) => Some((Err(error), reader)),
+                }
+            },
+        );
+        let _ = agent.connect_to(Lines::new(outgoing, incoming)).await;
+    }
+
+    /// Kill-on-drop backstop so a failed assertion can never leak the stub
+    /// process (the explicit kill+reap in each test is the primary path).
+    struct StubChild(tokio::process::Child);
+
+    impl Drop for StubChild {
+        fn drop(&mut self) {
+            let _ = self.0.start_kill();
+        }
+    }
+
+    /// Re-execute this test binary as the stub adapter with piped stdio.
+    /// Returns the child (kill-on-drop guard), its stdin/stdout for the
+    /// production transport, and a live-drained stderr log (drained so the
+    /// stub can never block on a full pipe, and available for failure
+    /// diagnostics and method-sequence assertions).
+    fn spawn_stub_adapter(
+        version: &str,
+    ) -> (
+        StubChild,
+        tokio::process::ChildStdin,
+        tokio::process::ChildStdout,
+        Arc<Mutex<String>>,
+    ) {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut command = tokio::process::Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "agents::acp::runtime::tests::acp_stub_agent_stdio",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STUB_AGENT_ENV, "1")
+            .env(STUB_VERSION_ENV, version)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("spawn stub adapter process");
+        let stdin = child.stdin.take().expect("stub stdin");
+        let stdout = child.stdout.take().expect("stub stdout");
+        let stderr = child.stderr.take().expect("stub stderr");
+        let stderr_log = Arc::new(Mutex::new(String::new()));
+        let log = stderr_log.clone();
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => log.lock().unwrap().push_str(&line),
+                }
+            }
+        });
+        (StubChild(child), stdin, stdout, stderr_log)
+    }
+
+    /// Kill and reap the stub, bounded, so no failure path leaks it.
+    async fn kill_and_reap_stub(child: &mut StubChild) {
+        let _ = child.0.start_kill();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.0.wait()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_subprocess_protocol_smoke_completes_prompt_with_tool_call_notifications() {
+        let (mut child, stdin, stdout, stderr_log) = spawn_stub_adapter("3.2.2");
+        // The exact production stdio framing, over a real spawned process.
+        let (transport, _stdout_eof) = agent_stdio_transport(stdin, stdout);
+        let output = ParentOutput::buffer();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = runtime_config("vibe-acp");
+        config.project_dir = temp_dir.path().to_owned();
+        let state = Arc::new(RuntimeState::new(
+            output.clone(),
+            &config,
+            Arc::new(NoopProviderSessionObserver),
+        ));
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        command_tx
+            .send(json!({ "type": "prompt", "id": "prompt-1", "message": "find my notes" }))
+            .unwrap();
+
+        let protocol = tokio::spawn(run_protocol(transport, config, state, command_rx));
+        // Bounded wait for the prompt response, detecting early child exit
+        // instead of hanging until the deadline.
+        let wait_for_response = async {
+            loop {
+                if output
+                    .snapshot()
+                    .iter()
+                    .any(|e| e["type"] == json!("response") && e["id"] == json!("prompt-1"))
+                {
+                    return true;
+                }
+                if matches!(child.0.try_wait(), Ok(Some(_))) {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            wait_for_response,
+        )
+        .await;
+        if !matches!(completed, Ok(true)) {
+            let events = output.snapshot();
+            let stderr = stderr_log.lock().unwrap().clone();
+            kill_and_reap_stub(&mut child).await;
+            panic!(
+                "stub prompt did not complete (timeout/early exit: {completed:?}). events: {events:#?}\nstub stderr: {stderr}"
+            );
+        }
+        // Closing the command channel ends run_protocol, which drops the
+        // transport (closing the stub's stdin) before we wait on the child.
+        drop(command_tx);
+        let protocol_result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            protocol,
+        )
+        .await
+        .expect("protocol should terminate after the command channel closes");
+        if let Err(error) = &protocol_result {
+            let stderr = stderr_log.lock().unwrap().clone();
+            kill_and_reap_stub(&mut child).await;
+            panic!("run_protocol failed: {error:?}\nstub stderr: {stderr}");
+        }
+        protocol_result.unwrap().unwrap();
+        // run_protocol has returned, so the transport — and with it the
+        // stub's stdin — is dropped. Give the stub a short grace period to
+        // exit on stdin EOF like a real adapter; production teardown kills
+        // the process tree rather than relying on graceful exit, so fall
+        // back to a bounded kill+reap (the StubChild drop guard is the
+        // backstop if this test panics from here on).
+        if tokio::time::timeout(std::time::Duration::from_secs(5), child.0.wait())
+            .await
+            .is_err()
+        {
+            kill_and_reap_stub(&mut child).await;
+        }
+
+        let events = output.drain();
+        // Handshake completed on the real process and the vibe-acp >= 3.2.2
+        // floor accepted the boundary version (rejection is tested separately).
+        let ready = events_of_type(&events, "acp_ready");
+        assert_eq!(ready.len(), 1, "exactly one acp_ready: {events:#?}");
+        assert_eq!(ready[0]["sessionId"], json!(STUB_SESSION_ID));
+        assert_eq!(ready[0]["agentInfo"]["version"], json!("3.2.2"));
+        // Exactly one tool start and one end for call-1, carrying the stub's
+        // unique completion payload — a lost completion update cannot fake this.
+        let starts: Vec<&Value> = events_of_type(&events, "tool_execution_start")
+            .into_iter()
+            .filter(|e| e["toolCallId"] == json!("call-1"))
+            .collect();
+        assert_eq!(starts.len(), 1, "exactly one tool start: {events:#?}");
+        assert_eq!(starts[0]["kind"], json!("search"));
+        let ends: Vec<&Value> = events_of_type(&events, "tool_execution_end")
+            .into_iter()
+            .filter(|e| e["toolCallId"] == json!("call-1"))
+            .collect();
+        assert_eq!(ends.len(), 1, "exactly one tool end: {events:#?}");
+        assert_eq!(ends[0]["isError"], json!(false));
+        assert_eq!(
+            ends[0]["result"]["content"][0]["text"],
+            json!(STUB_TOOL_RESULT)
+        );
+        // The assistant text delta arrived after the tool call.
+        let text_delta = events.iter().any(|e| {
+            e["type"] == json!("message_update")
+                && e["assistantMessageEvent"]["type"] == json!("text_delta")
+                && e["assistantMessageEvent"]["delta"]
+                    .as_str()
+                    .is_some_and(|delta| delta.contains(STUB_ANSWER_TEXT))
+        });
+        assert!(text_delta, "assistant text delta missing: {events:#?}");
+        // The turn ended cleanly and the prompt command succeeded.
+        let message_end = events_of_type(&events, "message_end");
+        assert_eq!(message_end.len(), 1, "exactly one message_end: {events:#?}");
+        assert_eq!(message_end[0]["message"]["stopReason"], json!("end_turn"));
+        let response = events_of_type(&events, "response");
+        assert_eq!(response.len(), 1, "exactly one response: {events:#?}");
+        assert_eq!(response[0]["id"], json!("prompt-1"));
+        assert_eq!(response[0]["success"], json!(true));
+        // The stub really received the full method sequence over its stdio.
+        let stderr = stderr_log.lock().unwrap().clone();
+        assert!(stderr.contains("[stub] initialize"), "stub stderr: {stderr}");
+        assert!(stderr.contains("[stub] session/new"), "stub stderr: {stderr}");
+        assert!(
+            stderr.contains("[stub] session/prompt"),
+            "stub stderr: {stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_subprocess_protocol_smoke_rejects_adapter_below_vibe_version_floor() {
+        // Enforcement case: 3.2.1 must be rejected at initialize, before any
+        // session/new is sent (the 3.2.2 case above only shows acceptance at
+        // the boundary).
+        let (mut child, stdin, stdout, stderr_log) = spawn_stub_adapter("3.2.1");
+        let (transport, _stdout_eof) = agent_stdio_transport(stdin, stdout);
+        let output = ParentOutput::buffer();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = runtime_config("vibe-acp");
+        config.project_dir = temp_dir.path().to_owned();
+        let state = Arc::new(RuntimeState::new(
+            output.clone(),
+            &config,
+            Arc::new(NoopProviderSessionObserver),
+        ));
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let protocol = tokio::spawn(run_protocol(transport, config, state, command_rx));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), protocol)
+            .await
+            .expect("protocol should terminate at the version floor")
+            .expect("protocol task join");
+        let error = result.expect_err("vibe-acp 3.2.1 must be rejected");
+        let error_text = format!("{error:?}");
+        assert!(
+            error_text.contains("too old") || error_text.contains("3.2.2"),
+            "unexpected floor error: {error_text}"
+        );
+        // Rejected before session/new: no acp_ready was emitted...
+        assert!(
+            events_of_type(&output.snapshot(), "acp_ready").is_empty(),
+            "no acp_ready may be emitted for a rejected adapter"
+        );
+        drop(command_tx);
+        // ...and the stub never saw session/new. run_protocol has returned,
+        // dropping the transport (the stub's stdin); allow a short graceful
+        // exit, then bounded kill+reap as production teardown does.
+        if tokio::time::timeout(std::time::Duration::from_secs(5), child.0.wait())
+            .await
+            .is_err()
+        {
+            kill_and_reap_stub(&mut child).await;
+        }
+        let stderr = stderr_log.lock().unwrap().clone();
+        assert!(stderr.contains("[stub] initialize"), "stub stderr: {stderr}");
+        assert!(
+            !stderr.contains("[stub] session/new"),
+            "session/new must not be sent to a below-floor adapter; stub stderr: {stderr}"
+        );
     }
 
     #[test]

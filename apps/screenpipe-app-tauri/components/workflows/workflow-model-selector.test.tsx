@@ -56,6 +56,20 @@ it("keeps only the exact saved ACP preset visible when its adapter flag is off",
  expect(captured.props.presetFilter(vibePreset("saved-vibe"))).toBe(true);
  expect(captured.props.presetFilter(vibePreset("other-vibe"))).toBe(false);
 });
+it("keeps a saved ACP preset visible and selected with every rollout flag off",async()=>{
+ // Regression for the picker's presetFilter and controlled selection under
+ // disabled rollout inputs (the rollout hooks are mocked in this file; this
+ // is not a rendered-picker or PostHog integration test). It fails on the old
+ // ordering, where the top-level gate ran before the saved-preset exception,
+ // and locks the intent: flags gate NEW choices only, never a saved preset.
+ acp.enabled=false;
+ acp.adapters=[];
+ pref.mode="preset:mistral vibe";
+ render(<WorkflowModelSelector/>);
+ await waitFor(()=>expect(captured.props.controlledPresetId).toBe("mistral vibe"));
+ expect(captured.props.presetFilter(vibePreset("mistral vibe"))).toBe(true);
+ expect(captured.props.presetFilter(vibePreset("other-vibe"))).toBe(false);
+});
 it("hides ACP preset row actions but keeps them for model presets",async()=>{
  render(<WorkflowModelSelector/>);
  await waitFor(()=>expect(captured.props.hidePresetActions).toBeDefined());
