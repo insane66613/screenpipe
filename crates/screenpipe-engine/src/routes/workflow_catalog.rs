@@ -208,7 +208,17 @@ pub fn reconcile(mut previous: Value, updates: Vec<Value>, through: &str) -> Res
     }
     previous["schemaVersion"] = json!(5);
     previous["revision"] = json!(previous["revision"].as_u64().unwrap_or(0) + 1);
-    previous["checkedThrough"] = json!(through);
+    // The coverage cursor is monotonic: a stale cycle end (a cycle created
+    // before a later window already advanced checkedThrough) must never move
+    // it backwards. Publishes of single drafts keep the previous cursor anyway.
+    let prev_through = previous["checkedThrough"]
+        .as_str()
+        .and_then(|v| DateTime::parse_from_rfc3339(v).ok());
+    let new_through = DateTime::parse_from_rfc3339(through).ok();
+    previous["checkedThrough"] = json!(match (prev_through, new_through) {
+        (Some(a), Some(b)) if a > b => a.to_rfc3339(),
+        _ => through.to_string(),
+    });
     previous["analyzedAt"] = json!(through);
     previous["days"] = json!(90);
     if previous["source"].is_null() {
@@ -357,16 +367,10 @@ pub(crate) async fn commit(
             "Catalog changed. Read it again before proposing updates.",
         ));
     }
-    if previous["checkedThrough"]
-        .as_str()
-        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-        .is_some_and(|v| v > through)
-    {
-        return Err(error(
-            StatusCode::CONFLICT,
-            "Checkpoint cannot move backwards.",
-        ));
-    }
+    // No "checkpoint cannot move backwards" 409 here: reconcile() clamps the
+    // written cursor to max(previous, through), so a stale cycle end can no
+    // longer fence publishes. Single-draft publishes keep the previous cursor
+    // entirely (see below); finish advances it monotonically.
     let pm = state.pipe_manager.as_ref().ok_or_else(|| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -834,6 +838,23 @@ mod tests {
         assert_eq!(result["revision"], 5);
         assert_eq!(result["changes"], json!({"created":0,"updated":1}));
     }
+    #[test]
+    fn stale_cycle_end_never_moves_checked_through_backwards() {
+        // A cycle created before a later window advanced the cursor must not
+        // fence publishes: the written cursor stays at the newer value.
+        let old = json!({"revision":9,"checkedThrough":"2026-12-20T17:06:51Z","analysis":{"workflows":[]}});
+        let result = reconcile(old, vec![], "2026-12-18T16:21:09Z").unwrap();
+        let kept = DateTime::parse_from_rfc3339(result["checkedThrough"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(kept, DateTime::parse_from_rfc3339("2026-12-20T17:06:51Z").unwrap());
+        assert_eq!(result["revision"], 10);
+        // A newer boundary still advances normally.
+        let old = json!({"revision":9,"checkedThrough":"2026-12-18T16:21:09Z","analysis":{"workflows":[]}});
+        let result = reconcile(old, vec![], "2026-12-21T00:00:00Z").unwrap();
+        assert_eq!(result["checkedThrough"], "2026-12-21T00:00:00Z");
+    }
+
     #[test]
     fn invalid_identity_cannot_create_an_alias_and_empty_update_keeps_catalog() {
         let old = json!({"analysis":{"workflows":[{"id":"wf-a","title":"Original"}]}});
