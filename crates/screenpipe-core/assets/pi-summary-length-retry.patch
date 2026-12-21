@@ -1,0 +1,74 @@
+--- a/dist/core/compaction/compaction.js
++++ b/dist/core/compaction/compaction.js
+@@ -22,12 +22,61 @@
+     const fits = context => bytes(context) + options.maxTokens <= model.contextWindow;
+     const full = contextFor(conversationText, previousSummary);
+     if (!model.contextWindow || fits(full)) {
+-        return checkedSummary(await completeSummarization(model, full, options, streamFn, retry, callbacks));
++        return summarizeContextWithRetry(full, 0);
+     }
+     if (!conversationText) {
+         throw summaryFailure(`Summarization envelope exceeds context: input ${bytes(full)} bytes, output ${options.maxTokens} tokens, context ${model.contextWindow} tokens; original history retained`);
+     }
+     const records = conversationText.split("\n\n").filter(Boolean).map(record => JSON.parse(record));
++    // screenpipe-summary-length-retry-v1
++    // On a length stop, retry once per level with an explicit concise target
++    // (re-checking the envelope), and for chunked input split the failing
++    // chunk in half. Bounded depth; cancellation is never retried; non-length
++    // errors propagate unchanged.
++    const CONCISE_TARGET = "\n\nThe previous attempt hit the output token limit. Be maximally concise: the summary MUST fit. Drop examples, repetition and filler.";
++    function appendConcise(context) {
++        const ctx = JSON.parse(JSON.stringify(context));
++        ctx.messages[0].content[0].text += CONCISE_TARGET;
++        return ctx;
++    }
++    async function summarizeContextWithRetry(context, depth) {
++        if (options.signal?.aborted) throw options.signal.reason ?? new Error("aborted");
++        try {
++            const result = checkedSummary(await completeSummarization(model, context, options, streamFn, retry, callbacks));
++            return { text: result.text, usage: result.usage };
++        }
++        catch (error) {
++            const isLength = error instanceof Error && error.message.includes("incomplete (length)");
++            if (isLength && !options.signal?.aborted && depth < 2) {
++                const retryContext = appendConcise(context);
++                if (model.contextWindow && !fits(retryContext)) throw error;
++                console.error(`screenpipe-summary-length-retry-v1: length stop at input ${bytes(context)} bytes, outbound cap ${options.maxTokens} tokens; retrying with concise target at depth ${depth + 1}`);
++                return summarizeContextWithRetry(retryContext, depth + 1);
++            }
++            throw error;
++        }
++    }
++    async function summarizeSerialized(parts, initialSummary, depth) {
++        const context = contextFor(parts.join("\n\n"), initialSummary);
++        try {
++            return await summarizeContextWithRetry(context, depth);
++        }
++        catch (error) {
++            const isLength = error instanceof Error && error.message.includes("incomplete (length)");
++            if (isLength && !options.signal?.aborted && depth < 2 && parts.length > 1) {
++                const mid = Math.ceil(parts.length / 2);
++                console.error(`screenpipe-summary-length-retry-v1: splitting failing chunk into ${mid}+${parts.length - mid} at depth ${depth + 1} (cap ${options.maxTokens} tokens)`);
++                let summary = initialSummary, usage;
++                for (const half of [parts.slice(0, mid), parts.slice(mid)]) {
++                    const sub = await summarizeSerialized(half, summary, depth + 1);
++                    summary = sub.text;
++                    usage = usage ? combineUsage(usage, sub.usage) : sub.usage;
++                }
++                return { text: summary, usage };
++            }
++            throw error;
++        }
++    }
+     let index = 0, offset = 0, summary = previousSummary, usage;
+     while (index < records.length) {
+         options.signal?.throwIfAborted();
+@@ -62,7 +111,7 @@
+         }
+         const context = contextFor(parts.join("\n\n"), summary);
+         try {
+-            const result = checkedSummary(await completeSummarization(model, context, options, streamFn, retry, callbacks));
++            const result = await summarizeSerialized(parts, summary, 0);
+             summary = result.text;
+             usage = usage ? combineUsage(usage, result.usage) : result.usage;
+         } catch (error) {

@@ -30,6 +30,10 @@ const BUDGET_PATCH: &str = include_str!("../../assets/pi-summary-budget.patch");
 const BUDGET_MARKER: &str = "// screenpipe-summary-budget-v1\n";
 const LENGTH_LOOP_PATCH: &str = include_str!("../../assets/pi-length-toolcall-loop.patch");
 const LENGTH_LOOP_MARKER: &str = "// screenpipe-length-toolcall-loop-v1\n";
+const NOABORT_PATCH: &str = include_str!("../../assets/pi-compaction-noabort.patch");
+const NOABORT_MARKER: &str = "// screenpipe-compaction-noabort-v1\n";
+const LENGTH_RETRY_PATCH: &str = include_str!("../../assets/pi-summary-length-retry.patch");
+const LENGTH_RETRY_MARKER: &str = "// screenpipe-summary-length-retry-v1\n";
 static PATCH_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn ensure_for_entrypoint(entrypoint: &Path) -> Result<()> {
@@ -76,6 +80,7 @@ pub fn ensure(install_dir: &Path) -> Result<()> {
                 (FAILURE_PATCH, FAILURE_MARKER),
                 (BUDGET_PATCH, BUDGET_MARKER),
                 (LENGTH_LOOP_PATCH, LENGTH_LOOP_MARKER),
+                (NOABORT_PATCH, NOABORT_MARKER),
             ][..],
         ),
         (
@@ -90,6 +95,7 @@ pub fn ensure(install_dir: &Path) -> Result<()> {
             &[
                 (VALIDATION_PATCH, VALIDATION_MARKER),
                 (CHUNKS_PATCH, CHUNKS_MARKER),
+                (LENGTH_RETRY_PATCH, LENGTH_RETRY_MARKER),
             ][..],
         ),
         (
@@ -146,6 +152,8 @@ mod tests {
             CHUNKS_PATCH,
             BUDGET_PATCH,
             LENGTH_LOOP_PATCH,
+            NOABORT_PATCH,
+            LENGTH_RETRY_PATCH,
         ] {
             let lf = asset.replace("\r\n", "\n");
             for patch in [&lf, &lf.replace('\n', "\r\n")] {
@@ -199,6 +207,23 @@ mod tests {
         )
         .unwrap()
         .is_none());
+        assert!(
+            patched_source_with_marker(LENGTH_LOOP_MARKER, NOABORT_PATCH, NOABORT_MARKER).is_err()
+        );
+        assert!(
+            patched_source_with_marker(NOABORT_MARKER, NOABORT_PATCH, NOABORT_MARKER)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            patched_source_with_marker(CHUNKS_MARKER, LENGTH_RETRY_PATCH, LENGTH_RETRY_MARKER)
+                .is_err()
+        );
+        assert!(
+            patched_source_with_marker(LENGTH_RETRY_MARKER, LENGTH_RETRY_PATCH, LENGTH_RETRY_MARKER)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

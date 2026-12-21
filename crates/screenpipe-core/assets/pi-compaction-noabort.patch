@@ -1,0 +1,40 @@
+--- a/dist/core/agent-session.js
++++ b/dist/core/agent-session.js
+@@ -1605,6 +1605,15 @@
+         const settings = this._getContextCompactionSettings();
+         if (!settings.enabled)
+             return false;
++        // screenpipe-compaction-noabort-v1
++        // After a failed compaction, do not retrigger on unchanged history;
++        // allow compaction again once new entries were appended.
++        if (this._compactionFailedAtEntries != null) {
++            const branchLength = this.sessionManager.getBranch().length;
++            if (branchLength <= this._compactionFailedAtEntries)
++                return false;
++            this._compactionFailedAtEntries = null;
++        }
+         // Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
+         if (skipAbortedCheck && assistantMessage.stopReason === "aborted")
+             return false;
+@@ -1813,10 +1822,18 @@
+             // screenpipe-compaction-failure-v1
+             const cancelled = Boolean(parentSignal?.aborted || this._autoCompactionAbortController?.signal.aborted);
+             // The summary request already exhausted Pi's bounded retry policy.
+-            // Stop this run before another tool step re-enters the same failure.
+-            // Original messages remain intact and a later prompt can retry.
+-            if (!cancelled && parentSignal) this.agent.abort();
++            // screenpipe-compaction-noabort-v1: never abort the run on a failed
++            // compaction. Keep the intact history and suppress an immediate
++            // retrigger on the same unchanged history; if the next full
++            // request does not fit, the provider's distinct overflow error is
++            // the resumable outcome. A user/deadline cancellation still aborts.
+             const errorMessage = error instanceof Error ? error.message : "compaction failed";
++            if (!cancelled) {
++                this._compactionFailedAtEntries = this.sessionManager.getBranch().length;
++                console.error(`screenpipe-compaction-noabort-v1: compaction failed (${errorMessage}); continuing with intact history, retrigger suppressed until new entries append`);
++            } else if (parentSignal) {
++                this.agent.abort();
++            }
+             if (started) {
+                 this._emit({
+                     type: "compaction_end",
