@@ -2739,6 +2739,11 @@ async fn ensure_pi_config(
         }
     }
 
+    // The merge above replaces whole provider entries, which would otherwise
+    // reset vibe-acp's model maxTokens to the preset default (4096). Re-apply
+    // the floor on every write so the cap survives until the adapter reads it.
+    screenpipe_core::agents::pi::floor_acp_model_budget_in_doc(&mut models_config);
+
     let models_str = serde_json::to_string_pretty(&models_config)
         .map_err(|e| format!("Failed to serialize models config: {}", e))?;
     std::fs::write(&models_path, models_str)
@@ -3486,6 +3491,24 @@ pub async fn pi_start_inner(
 
     screenpipe_core::agents::pi_compaction::ensure_for_entrypoint(Path::new(&pi_path))
         .map_err(|error| format!("Failed to prepare Pi compaction: {error}"))?;
+    // vibe-acp is pi-based and reads the shared pi models.json at startup.
+    // Floor its models' maxTokens after all config merges above and before
+    // the adapter spawns, so pi's compaction summarization (capped by the
+    // model's maxTokens) doesn't abort long unattended runs with
+    // "Summarization incomplete (length)".
+    if use_acp {
+        match screenpipe_core::agents::pi::pi_config_dir() {
+            Ok(dir) => {
+                if let Err(error) = screenpipe_core::agents::pi::ensure_acp_model_budget_at(&dir)
+                {
+                    warn!("failed to floor ACP model maxTokens: {error:#}");
+                }
+            }
+            Err(error) => {
+                warn!("could not resolve pi config dir for ACP model budget floor: {error:#}");
+            }
+        }
+    }
     let bun_path = find_bun_executable().unwrap_or_else(|| "NOT FOUND".to_string());
     info!(
         "Starting {} from {} in dir: {} with provider: {} model: {} bun: {}",

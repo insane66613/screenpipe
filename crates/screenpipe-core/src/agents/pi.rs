@@ -1719,6 +1719,10 @@ impl PiExecutor {
             }
         }
 
+        // Every write of models.json re-applies the vibe-acp maxTokens floor, so a
+        // later merge can never regress it to the 4096 default (lost update).
+        floor_acp_model_budget_in_doc(&mut models_config);
+
         // Atomic write: write to unique temp file then rename to prevent partial reads.
         // Use a unique suffix to avoid races when multiple pipes call this concurrently
         // (all pipes share this process, so PID alone isn't enough).
@@ -2365,17 +2369,12 @@ fn pipe_mcp_servers_allowed(project_dir: &Path) -> Option<bool> {
 /// "Summarization incomplete (length): no complete text summary" followed by
 /// "LLM error: The operation was aborted". Raise the output cap for vibe's own
 /// models only — read-modify-write, never wipe user-managed entries.
-fn ensure_acp_model_budget_at(config_dir: &Path) -> Result<bool> {
-    const FLOOR: i64 = 65536;
-    let models_path = config_dir.join("models.json");
-    let text = match std::fs::read_to_string(&models_path) {
-        Ok(text) => text,
-        Err(_) => return Ok(false), // no file yet — nothing to floor
-    };
-    let mut doc: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(_) => return Ok(false), // corrupt — leave it to ensure_pi_config's rebuild path
-    };
+///
+/// Raise `maxTokens` to at least [`ACP_MODEL_MAX_TOKENS_FLOOR`] for every model
+/// whose id starts with `mistral-vibe/`, in place. Pure: no I/O, never removes
+/// entries, so every writer that calls it before persisting models.json keeps
+/// the floor (no lost-update regression to 4096).
+pub fn floor_acp_model_budget_in_doc(doc: &mut serde_json::Value) -> bool {
     let mut changed = false;
     if let Some(providers) = doc.get_mut("providers").and_then(|p| p.as_object_mut()) {
         for provider in providers.values_mut() {
@@ -2386,14 +2385,34 @@ fn ensure_acp_model_budget_at(config_dir: &Path) -> Result<bool> {
                         continue;
                     }
                     let current = model.get("maxTokens").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if current < FLOOR {
-                        model["maxTokens"] = serde_json::json!(FLOOR);
+                    if current < ACP_MODEL_MAX_TOKENS_FLOOR {
+                        model["maxTokens"] = serde_json::json!(ACP_MODEL_MAX_TOKENS_FLOOR);
                         changed = true;
                     }
                 }
             }
         }
     }
+    changed
+}
+
+/// Minimum output cap for vibe's own models in the shared pi models.json.
+pub const ACP_MODEL_MAX_TOKENS_FLOOR: i64 = 65536;
+
+/// Called from every models.json writer (core and desktop `ensure_pi_config`)
+/// and from the desktop `pi_start` ACP spawn path right before the adapter
+/// process launches, so vibe-acp never reads a sub-floor cap.
+pub fn ensure_acp_model_budget_at(config_dir: &Path) -> Result<bool> {
+    let models_path = config_dir.join("models.json");
+    let text = match std::fs::read_to_string(&models_path) {
+        Ok(text) => text,
+        Err(_) => return Ok(false), // no file yet — nothing to floor
+    };
+    let mut doc: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return Ok(false), // corrupt — leave it to ensure_pi_config's rebuild path
+    };
+    let changed = floor_acp_model_budget_in_doc(&mut doc);
     if changed {
         std::fs::write(&models_path, serde_json::to_string_pretty(&doc)?)?;
     }
@@ -2431,6 +2450,45 @@ mod acp_model_budget_tests {
         );
         // Idempotent: second run changes nothing.
         assert!(!ensure_acp_model_budget_at(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn writer_merge_preserves_floor_no_lost_update() {
+        // Simulates the desktop ensure_pi_config merge (whole-provider replace)
+        // followed by the in-writer floor: the floor must survive every write,
+        // and an unrelated provider edit must not be lost either.
+        let mut doc: serde_json::Value = serde_json::from_str(
+            r#"{"providers":{
+                "custom":{"baseUrl":"http://127.0.0.1:51828/openai/v1","models":[
+                    {"id":"mistral-vibe/mistral-5-0-flash","maxTokens":65536}
+                ]},
+                "openai-chatgpt":{"models":[{"id":"gpt-6-luna","maxTokens":4096}]}
+            }}"#,
+        )
+        .unwrap();
+        // A desktop merge replaces the "custom" provider wholesale with a
+        // fresh 4096 entry...
+        let replacement = serde_json::json!({
+            "baseUrl": "http://localhost:21128/v1",
+            "api": "openai-completions",
+            "apiKey": "$CUSTOM_API_KEY",
+            "models": [{"id":"mistral-vibe/mistral-5-0-flash","maxTokens":4096}]
+        });
+        doc["providers"]["custom"] = replacement;
+        // ...and every writer re-applies the floor before persisting.
+        assert!(floor_acp_model_budget_in_doc(&mut doc));
+        assert_eq!(
+            doc["providers"]["custom"]["models"][0]["maxTokens"],
+            65536,
+            "floor re-applied on write"
+        );
+        assert_eq!(
+            doc["providers"]["openai-chatgpt"]["models"][0]["maxTokens"],
+            4096,
+            "unrelated provider untouched"
+        );
+        // Idempotent once floored.
+        assert!(!floor_acp_model_budget_in_doc(&mut doc));
     }
 
     #[test]
