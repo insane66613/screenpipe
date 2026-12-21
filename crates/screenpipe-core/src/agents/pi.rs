@@ -2359,6 +2359,94 @@ fn pipe_mcp_servers_allowed(project_dir: &Path) -> Option<bool> {
     Some(perms.is_endpoint_allowed("GET", "/mcp-servers"))
 }
 
+/// vibe-acp sessions read the shared pi `models.json` (children inherit
+/// PI_CODING_AGENT_DIR). Vibe's own model entries ship maxTokens 4096, which
+/// caps pi's compaction summarization; long unattended runs then die with
+/// "Summarization incomplete (length): no complete text summary" followed by
+/// "LLM error: The operation was aborted". Raise the output cap for vibe's own
+/// models only — read-modify-write, never wipe user-managed entries.
+fn ensure_acp_model_budget_at(config_dir: &Path) -> Result<bool> {
+    const FLOOR: i64 = 65536;
+    let models_path = config_dir.join("models.json");
+    let text = match std::fs::read_to_string(&models_path) {
+        Ok(text) => text,
+        Err(_) => return Ok(false), // no file yet — nothing to floor
+    };
+    let mut doc: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return Ok(false), // corrupt — leave it to ensure_pi_config's rebuild path
+    };
+    let mut changed = false;
+    if let Some(providers) = doc.get_mut("providers").and_then(|p| p.as_object_mut()) {
+        for provider in providers.values_mut() {
+            if let Some(models) = provider.get_mut("models").and_then(|m| m.as_array_mut()) {
+                for model in models.iter_mut() {
+                    let id = model.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if !id.starts_with("mistral-vibe/") {
+                        continue;
+                    }
+                    let current = model.get("maxTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if current < FLOOR {
+                        model["maxTokens"] = serde_json::json!(FLOOR);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        std::fs::write(&models_path, serde_json::to_string_pretty(&doc)?)?;
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod acp_model_budget_tests {
+    use super::*;
+
+    #[test]
+    fn floors_only_vibe_models_and_never_wipes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":{
+                "custom":{"baseUrl":"http://127.0.0.1:51828/openai/v1","models":[
+                    {"id":"mistral-vibe/mistral-5-0-flash","maxTokens":4096},
+                    {"id":"m365-copilot-gpt62-sol-reasoning","maxTokens":8192,"contextWindow":128000}
+                ]},
+                "mistral":{"models":[{"id":"deepseek-v4-1-flash-1017","maxTokens":4096}]}
+            }}"#,
+        )
+        .unwrap();
+        assert!(ensure_acp_model_budget_at(dir.path()).unwrap());
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("models.json")).unwrap())
+                .unwrap();
+        let custom = &doc["providers"]["custom"]["models"];
+        assert_eq!(custom[0]["maxTokens"], 65536, "vibe model floored");
+        assert_eq!(custom[1]["maxTokens"], 8192, "non-vibe custom model untouched");
+        assert_eq!(
+            doc["providers"]["mistral"]["models"][0]["maxTokens"], 4096,
+            "non-vibe provider untouched"
+        );
+        // Idempotent: second run changes nothing.
+        assert!(!ensure_acp_model_budget_at(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn missing_or_corrupt_file_is_a_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ensure_acp_model_budget_at(dir.path()).unwrap());
+        std::fs::write(dir.path().join("models.json"), "{not json").unwrap();
+        assert!(!ensure_acp_model_budget_at(dir.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("models.json")).unwrap(),
+            "{not json",
+            "corrupt file must not be rewritten"
+        );
+    }
+}
+
 #[cfg(test)]
 mod mcp_bridge_gate_tests {
     use super::*;
@@ -2454,6 +2542,13 @@ async fn run_acp_handoff(
     PiExecutor::ensure_mcp_bridge_extension(working_dir)?;
     PiExecutor::ensure_register_artifact_extension(working_dir)?;
     PiExecutor::ensure_structured_output_extension(working_dir)?;
+    // vibe-acp reads the shared pi models.json; floor its models' maxTokens so
+    // compaction summarization doesn't abort long unattended runs.
+    if let Ok(dir) = get_pi_config_dir() {
+        if let Err(error) = ensure_acp_model_budget_at(&dir) {
+            warn!("failed to floor ACP model maxTokens: {error:#}");
+        }
+    }
     let acp = crate::agents::acp::AcpExecutor::with_shared_user_token(
         pi.user_token.clone(),
         pi.api_url.clone(),
