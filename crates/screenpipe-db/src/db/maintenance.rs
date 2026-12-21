@@ -1772,13 +1772,32 @@ impl DatabaseManager {
     }
 
     pub(crate) fn spawn_startup_integrity_check(&self, database_path: Arc<str>) {
+        // quick_check scans every page: on multi-GB databases it burns minutes
+        // of I/O at boot (observed: 154s on a 4.2GB index.sqlite) and starves
+        // capture. Skip it for large files — corruption is still caught by
+        // worker query errors and the `screenpipe db recover` path.
+        const SKIP_ABOVE_BYTES: u64 = 1 << 30; // 1 GiB
+        if let Ok(meta) = std::fs::metadata(std::path::Path::new(&*database_path)) {
+            if meta.len() > SKIP_ABOVE_BYTES {
+                debug!(
+                    db = %database_path,
+                    bytes = meta.len(),
+                    "startup integrity check: skipped, database larger than 1 GiB"
+                );
+                return;
+            }
+        }
         let pool = self.startup_integrity_pool();
         let persistent_failure_hook = self.persistent_failure_hook.clone();
         crate::recovery::register_database_pool(std::path::Path::new(&*database_path), &pool);
-        let timeout = Duration::from_secs(self.storage.as_ref().map_or_else(
-            || crate::storage::StorageBudget::default().lifecycle_timeout_secs,
-            |storage| storage.descriptor.budget.lifecycle_timeout_secs,
-        ));
+        let timeout = Duration::min(
+            Duration::from_secs(self.storage.as_ref().map_or_else(
+                || crate::storage::StorageBudget::default().lifecycle_timeout_secs,
+                |storage| storage.descriptor.budget.lifecycle_timeout_secs,
+            )),
+            // Hard cap: the scan must never hold boot-time I/O for minutes.
+            Duration::from_secs(60),
+        );
         let health = self.write_queue_health.clone();
         let shutdown = self.close_token.clone();
         tokio::spawn(async move {
