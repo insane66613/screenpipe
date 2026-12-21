@@ -4385,15 +4385,28 @@ impl PipeManager {
         } else {
             // No preset — use user's default preset
             match resolve_preset(&self.pipes_dir, "default") {
-                Some(resolved) => (
-                    resolved.model,
-                    resolved.provider,
-                    resolved.url,
-                    resolved.api_key,
-                    resolved.prompt,
-                    resolved.executor.unwrap_or_else(|| config.agent.clone()),
-                    resolved.executor_config,
-                ),
+                Some(resolved) => {
+                    // Workflow tasks keep their configured agent: PiExecutor
+                    // applies the workflow model choice (workflows-model.json)
+                    // itself, together with the pipeline gates (pending-input
+                    // short-circuit, admission, save_state), and hands off to
+                    // the ACP executor when that choice is an ACP preset. Routing
+                    // them straight to the "acp" executor here would skip those.
+                    let run_agent = if crate::workflows::workspace::is_task(&config.name) {
+                        config.agent.clone()
+                    } else {
+                        resolved.executor.unwrap_or_else(|| config.agent.clone())
+                    };
+                    (
+                        resolved.model,
+                        resolved.provider,
+                        resolved.url,
+                        resolved.api_key,
+                        resolved.prompt,
+                        run_agent,
+                        resolved.executor_config,
+                    )
+                }
                 None => (
                     config.model.clone(),
                     config.provider.clone(),
