@@ -2370,10 +2370,12 @@ fn pipe_mcp_servers_allowed(project_dir: &Path) -> Option<bool> {
 /// "LLM error: The operation was aborted". Raise the output cap for vibe's own
 /// models only — read-modify-write, never wipe user-managed entries.
 ///
-/// Raise `maxTokens` to at least [`ACP_MODEL_MAX_TOKENS_FLOOR`] for every model
-/// whose id starts with `mistral-vibe/`, in place. Pure: no I/O, never removes
-/// entries, so every writer that calls it before persisting models.json keeps
-/// the floor (no lost-update regression to 4096).
+/// Set `maxTokens` to exactly [`ACP_MODEL_MAX_TOKENS_FLOOR`] for every model
+/// whose id starts with `mistral-vibe/`, in place. Exact (not a one-way floor)
+/// because the quarter-of-remaining-context clamp means an oversized maxTokens
+/// shrinks the compaction-summary budget. Pure: no I/O, never removes entries,
+/// so every writer that calls it before persisting models.json keeps the value
+/// (no lost-update regression to 4096).
 pub fn floor_acp_model_budget_in_doc(doc: &mut serde_json::Value) -> bool {
     let mut changed = false;
     if let Some(providers) = doc.get_mut("providers").and_then(|p| p.as_object_mut()) {
@@ -2385,7 +2387,7 @@ pub fn floor_acp_model_budget_in_doc(doc: &mut serde_json::Value) -> bool {
                         continue;
                     }
                     let current = model.get("maxTokens").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if current < ACP_MODEL_MAX_TOKENS_FLOOR {
+                    if current != ACP_MODEL_MAX_TOKENS_FLOOR {
                         model["maxTokens"] = serde_json::json!(ACP_MODEL_MAX_TOKENS_FLOOR);
                         changed = true;
                     }
@@ -2396,8 +2398,16 @@ pub fn floor_acp_model_budget_in_doc(doc: &mut serde_json::Value) -> bool {
     changed
 }
 
-/// Minimum output cap for vibe's own models in the shared pi models.json.
-pub const ACP_MODEL_MAX_TOKENS_FLOOR: i64 = 65536;
+/// Managed output cap for vibe's own models in the shared pi models.json.
+///
+/// Not 65536 on purpose: pi's context-compaction logic (both the managed
+/// runtime's screenpipe-summary-budget patch and vibe-acp's bundled harness)
+/// clamps the compaction summary to a quarter of `window - prompt - maxTokens`.
+/// With a 128k window and maxTokens 65536 that leaves only ~8k tokens for the
+/// summary (observed: "Summarization incomplete (length)" at 7848 output tokens),
+/// so a huge maxTokens actually *shrinks* the summary budget. ~24k balances
+/// the clamp: summary cap ~= min(0.8*reserveTokens, maxTokens, (window-prompt-maxTokens)/4).
+pub const ACP_MODEL_MAX_TOKENS_FLOOR: i64 = 24576;
 
 /// Called from every models.json writer (core and desktop `ensure_pi_config`)
 /// and from the desktop `pi_start` ACP spawn path right before the adapter
@@ -2442,7 +2452,7 @@ mod acp_model_budget_tests {
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("models.json")).unwrap())
                 .unwrap();
         let custom = &doc["providers"]["custom"]["models"];
-        assert_eq!(custom[0]["maxTokens"], 65536, "vibe model floored");
+        assert_eq!(custom[0]["maxTokens"], 24576, "vibe model floored");
         assert_eq!(custom[1]["maxTokens"], 8192, "non-vibe custom model untouched");
         assert_eq!(
             doc["providers"]["mistral"]["models"][0]["maxTokens"], 4096,
@@ -2460,7 +2470,7 @@ mod acp_model_budget_tests {
         let mut doc: serde_json::Value = serde_json::from_str(
             r#"{"providers":{
                 "custom":{"baseUrl":"http://127.0.0.1:51828/openai/v1","models":[
-                    {"id":"mistral-vibe/mistral-5-0-flash","maxTokens":65536}
+                    {"id":"mistral-vibe/mistral-5-0-flash","maxTokens":24576}
                 ]},
                 "openai-chatgpt":{"models":[{"id":"gpt-6-luna","maxTokens":4096}]}
             }}"#,
@@ -2479,7 +2489,7 @@ mod acp_model_budget_tests {
         assert!(floor_acp_model_budget_in_doc(&mut doc));
         assert_eq!(
             doc["providers"]["custom"]["models"][0]["maxTokens"],
-            65536,
+            24576,
             "floor re-applied on write"
         );
         assert_eq!(
@@ -3394,6 +3404,15 @@ fn ensure_pi_startup_settings_inner(config_dir: &Path, bun: Option<&str>) -> Res
     if let Some(compaction) = compaction.as_object_mut() {
         if !compaction.contains_key("keepRecentTokens") {
             compaction.insert("keepRecentTokens".into(), json!(8192));
+            changed = true;
+        }
+        // Pi caps compaction-summary output at min(0.8 * reserveTokens,
+        // model.maxTokens). The pi default (16384) yields a ~13k summary cap,
+        // which truncates long unattended pipe/workflow histories and aborts the
+        // run with "Summarization incomplete (length)". Raise the managed
+        // default so summaries fit; explicit user settings win.
+        if !compaction.contains_key("reserveTokens") {
+            compaction.insert("reserveTokens".into(), json!(32768));
             changed = true;
         }
     }
@@ -6832,16 +6851,22 @@ mod tests {
     fn pi_compaction_default_does_not_replace_explicit_or_invalid_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        for original in [
-            r#"{"compaction":{"keepRecentTokens":24000}}"#,
-            "invalid",
-            "[]",
-            r#"{"compaction":null}"#,
-        ] {
+        // Invalid / non-object / explicit-null compaction is left alone.
+        for original in ["invalid", "[]", r#"{"compaction":null}"#] {
             std::fs::write(&path, original).unwrap();
             ensure_pi_settings_defaults(dir.path()).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         }
+        // Explicit keepRecentTokens is preserved; a missing reserveTokens
+        // still gets the managed default (summary-output cap).
+        std::fs::write(&path, r#"{"compaction":{"keepRecentTokens":24000}}"#).unwrap();
+        ensure_pi_settings_defaults(dir.path()).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            settings["compaction"],
+            json!({"keepRecentTokens":24000,"reserveTokens":32768})
+        );
     }
 
     #[test]
@@ -6861,6 +6886,7 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
             ensure_pi_settings_defaults(dir.path()).unwrap();
             settings["packages"] = json!(["npm:other-extension", REQUIRED_PI_EXTENSION_PACKAGE]);
+            settings["compaction"]["reserveTokens"] = json!(32768);
             let migrated: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(migrated, settings);
@@ -6972,7 +6998,10 @@ mod tests {
         let settings: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap())
                 .unwrap();
-        assert_eq!(settings, json!({"compaction":{"keepRecentTokens":8192}}));
+        assert_eq!(
+            settings,
+            json!({"compaction":{"keepRecentTokens":8192,"reserveTokens":32768}})
+        );
     }
 
     /// First-run seed copies config + screenpipe-owned sessions from the
