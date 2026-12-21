@@ -1410,9 +1410,22 @@ impl PiExecutor {
     /// registered (the tools return a helpful "none registered" message).
     pub fn ensure_mcp_bridge_extension(project_dir: &Path) -> Result<()> {
         let ext_dir = project_dir.join(".pi").join("extensions");
+        let ext_path = ext_dir.join("mcp-bridge.ts");
+        // A pipe whose permissions deny GET /mcp-servers would see every
+        // sp_mcp_* call fail with 403 (the bridge's discovery endpoint), which
+        // makes agents believe MCP tools exist but are broken and give up on
+        // routes that ARE allowed (GET /search, /elements, ...). Don't
+        // advertise the bridge there; remove a stale copy. Chat projects have
+        // no permissions file and keep the bridge.
+        if pipe_mcp_servers_allowed(project_dir) == Some(false) {
+            if ext_path.exists() {
+                std::fs::remove_file(&ext_path)?;
+                info!("mcp-bridge extension removed (pipe may not call GET /mcp-servers)");
+            }
+            return Ok(());
+        }
         std::fs::create_dir_all(&ext_dir)?;
         let ext_content = include_str!("../../assets/extensions/mcp-bridge.ts");
-        let ext_path = ext_dir.join("mcp-bridge.ts");
         std::fs::write(&ext_path, ext_content)?;
         debug!("mcp-bridge extension installed at {:?}", ext_path);
         Ok(())
@@ -2337,6 +2350,69 @@ impl PiExecutor {
     }
 }
 
+/// `Some(true/false)` when the project dir is a pipe with a serialized
+/// permissions file (deciding whether `GET /mcp-servers` is allowed), `None`
+/// when there is no pipe permissions file (chat and other non-pipe projects).
+fn pipe_mcp_servers_allowed(project_dir: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(project_dir.join(".screenpipe-permissions.json")).ok()?;
+    let perms: crate::pipes::permissions::PipePermissions = serde_json::from_str(&text).ok()?;
+    Some(perms.is_endpoint_allowed("GET", "/mcp-servers"))
+}
+
+#[cfg(test)]
+mod mcp_bridge_gate_tests {
+    use super::*;
+
+    fn write_perms(dir: &Path, allow: &str) {
+        std::fs::write(
+            dir.join(".screenpipe-permissions.json"),
+            format!(
+                r#"{{"pipe_name":"t","allow_rules":[{}],"deny_rules":[],"use_default_allowlist":true,"time_range":null,"days":null,"privacy_filter":false}}"#,
+                allow
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bridge_removed_when_pipe_cannot_call_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        write_perms(dir.path(), r#"{"type":"api","method":"GET","path":"/search"}"#);
+        // Default allowlist does not include /mcp-servers.
+        assert_eq!(pipe_mcp_servers_allowed(dir.path()), Some(false));
+        PiExecutor::ensure_mcp_bridge_extension(dir.path()).unwrap();
+        assert!(!dir.path().join(".pi/extensions/mcp-bridge.ts").exists());
+    }
+
+    #[test]
+    fn bridge_kept_when_pipe_may_call_mcp_servers_or_has_no_permissions_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write_perms(
+            dir.path(),
+            r#"{"type":"api","method":"GET","path":"/mcp-servers"},{"type":"api","method":"GET","path":"/mcp-servers/*/tools"},{"type":"api","method":"POST","path":"/mcp-servers/*/call"}"#,
+        );
+        assert_eq!(pipe_mcp_servers_allowed(dir.path()), Some(true));
+        PiExecutor::ensure_mcp_bridge_extension(dir.path()).unwrap();
+        assert!(dir.path().join(".pi/extensions/mcp-bridge.ts").exists());
+
+        // No permissions file (chat projects): bridge stays installed.
+        let chat = tempfile::tempdir().unwrap();
+        assert_eq!(pipe_mcp_servers_allowed(chat.path()), None);
+        PiExecutor::ensure_mcp_bridge_extension(chat.path()).unwrap();
+        assert!(chat.path().join(".pi/extensions/mcp-bridge.ts").exists());
+    }
+
+    #[test]
+    fn stale_bridge_is_removed_once_permissions_deny_it() {
+        let dir = tempfile::tempdir().unwrap();
+        PiExecutor::ensure_mcp_bridge_extension(dir.path()).unwrap();
+        assert!(dir.path().join(".pi/extensions/mcp-bridge.ts").exists());
+        write_perms(dir.path(), r#"{"type":"api","method":"GET","path":"/search"}"#);
+        PiExecutor::ensure_mcp_bridge_extension(dir.path()).unwrap();
+        assert!(!dir.path().join(".pi/extensions/mcp-bridge.ts").exists());
+    }
+}
+
 /// When a workflow task's saved preset uses the ACP executor, return its agent
 /// config so the run can be delegated to the ACP runtime. A raw-Pi spawn must
 /// never see provider "acp": pi-coding-agent has no such provider in its model
@@ -2366,6 +2442,18 @@ async fn run_acp_handoff(
     session_owner: Option<&str>,
     executor_config: &serde_json::Value,
 ) -> Result<AgentOutput> {
+    // Same project extensions the raw-Pi path installs, minus pi's own
+    // models.json (the ACP agent has no pi provider registry). The MCP bridge
+    // is gate-aware: it is only kept when the pipe may call GET /mcp-servers.
+    PiExecutor::ensure_screenpipe_skill_auto(working_dir)?;
+    PiExecutor::ensure_web_search_extension_with_api_url(working_dir, Some("acp"), &pi.api_url)?;
+    PiExecutor::ensure_context_pruning_extension(working_dir)?;
+    PiExecutor::ensure_tinfoil_extension(working_dir)?;
+    PiExecutor::ensure_orphan_guard_extension(working_dir)?;
+    PiExecutor::ensure_self_improvement_extension(working_dir)?;
+    PiExecutor::ensure_mcp_bridge_extension(working_dir)?;
+    PiExecutor::ensure_register_artifact_extension(working_dir)?;
+    PiExecutor::ensure_structured_output_extension(working_dir)?;
     let acp = crate::agents::acp::AcpExecutor::with_shared_user_token(
         pi.user_token.clone(),
         pi.api_url.clone(),
