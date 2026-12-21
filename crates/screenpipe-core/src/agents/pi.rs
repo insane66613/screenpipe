@@ -2391,6 +2391,13 @@ pub fn floor_acp_model_budget_in_doc(doc: &mut serde_json::Value) -> bool {
                         model["maxTokens"] = serde_json::json!(ACP_MODEL_MAX_TOKENS_FLOOR);
                         changed = true;
                     }
+                    // Without an explicit contextWindow pi's chunked
+                    // summarizer mis-sizes its fits() check (bytes + maxTokens
+                    // vs. window); pin the real 128k window of vibe's models.
+                    if model.get("contextWindow").and_then(|v| v.as_i64()).is_none() {
+                        model["contextWindow"] = serde_json::json!(ACP_MODEL_CONTEXT_WINDOW);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2408,6 +2415,10 @@ pub fn floor_acp_model_budget_in_doc(doc: &mut serde_json::Value) -> bool {
 /// so a huge maxTokens actually *shrinks* the summary budget. ~24k balances
 /// the clamp: summary cap ~= min(0.8*reserveTokens, maxTokens, (window-prompt-maxTokens)/4).
 pub const ACP_MODEL_MAX_TOKENS_FLOOR: i64 = 24576;
+
+/// Real context window of vibe's mistral-vibe/* models; pinned explicitly so
+/// pi's chunked summarizer sizes requests correctly when the entry omits it.
+pub const ACP_MODEL_CONTEXT_WINDOW: i64 = 128000;
 
 /// Called from every models.json writer (core and desktop `ensure_pi_config`)
 /// and from the desktop `pi_start` ACP spawn path right before the adapter
@@ -2453,7 +2464,15 @@ mod acp_model_budget_tests {
                 .unwrap();
         let custom = &doc["providers"]["custom"]["models"];
         assert_eq!(custom[0]["maxTokens"], 24576, "vibe model floored");
+        assert_eq!(
+            custom[0]["contextWindow"], 128000,
+            "vibe model context window pinned"
+        );
         assert_eq!(custom[1]["maxTokens"], 8192, "non-vibe custom model untouched");
+        assert_eq!(
+            custom[1]["contextWindow"], 128000,
+            "non-vibe model context window untouched"
+        );
         assert_eq!(
             doc["providers"]["mistral"]["models"][0]["maxTokens"], 4096,
             "non-vibe provider untouched"
@@ -2491,6 +2510,10 @@ mod acp_model_budget_tests {
             doc["providers"]["custom"]["models"][0]["maxTokens"],
             24576,
             "floor re-applied on write"
+        );
+        assert_eq!(
+            doc["providers"]["custom"]["models"][0]["contextWindow"], 128000,
+            "context window re-applied on write"
         );
         assert_eq!(
             doc["providers"]["openai-chatgpt"]["models"][0]["maxTokens"],
