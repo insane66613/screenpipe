@@ -2173,17 +2173,14 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         other => other,
     };
 
-    let is_pipe_compatible = |preset: &serde_json::Value| {
-        preset.get("provider").and_then(|value| value.as_str()) != Some("acp")
-    };
-
     let preset = if !exact && normalized_id == "default" {
-        // Preserve existing scheduled behavior when the user's chat default is
-        // ACP: only an explicit pipe selection opts into the ACP executor.
-        // Otherwise prefer the dedicated `pipes` preset, then another raw one.
+        // The implicit default follows the user's chat default preset, ACP
+        // included: an ACP default resolves with executor "acp" and runs on
+        // the desktop ACP runtime (registered as "acp" in the app and CLI).
+        // Ordering: the default preset, then the dedicated `pipes` preset,
+        // then any other preset.
         presets
             .iter()
-            .filter(|preset| is_pipe_compatible(preset))
             .find(|p| {
                 p.get("defaultPreset")
                     .and_then(|v| v.as_bool())
@@ -2192,10 +2189,9 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
             .or_else(|| {
                 presets
                     .iter()
-                    .filter(|preset| is_pipe_compatible(preset))
                     .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("pipes"))
             })
-            .or_else(|| presets.iter().find(|preset| is_pipe_compatible(preset)))
+            .or_else(|| presets.iter().next())
     } else {
         presets
             .iter()
@@ -12407,7 +12403,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_acp_presets_resolve_without_changing_the_legacy_default() {
+    fn default_preset_resolution_follows_an_acp_chat_default() {
         let temp = tempfile::tempdir().unwrap();
         let pipes_dir = temp.path().join("pipes");
         std::fs::create_dir_all(&pipes_dir).unwrap();
@@ -12439,9 +12435,14 @@ mod tests {
         )
         .unwrap();
 
-        let default = resolve_preset(&pipes_dir, "default").expect("raw Pi default fallback");
-        assert_eq!(default.provider.as_deref(), Some("screenpipe"));
-        assert_eq!(default.model, "auto");
+        // The implicit "default" now follows the ACP chat default: pipes without
+        // an explicit preset run on the ACP executor instead of falling back to a
+        // raw Pi provider.
+        let default = resolve_preset(&pipes_dir, "default").expect("default preset");
+        assert_eq!(default.provider.as_deref(), Some("acp"));
+        assert_eq!(default.executor.as_deref(), Some("acp"));
+        assert_eq!(default.model, "gpt-5.6-codex");
+        assert_eq!(default.executor_config.as_ref().unwrap()["id"], "codex-acp");
         let acp = resolve_preset(&pipes_dir, "coding-agent").expect("explicit ACP preset");
         assert_eq!(acp.provider.as_deref(), Some("acp"));
         assert_eq!(acp.executor.as_deref(), Some("acp"));
