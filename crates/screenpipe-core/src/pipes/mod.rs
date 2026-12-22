@@ -3225,6 +3225,11 @@ pub struct PipeManager {
     event_runs_active: Arc<std::sync::atomic::AtomicUsize>,
     /// Process-lifetime peak of `event_runs_active`, reported to analytics.
     event_runs_peak: Arc<std::sync::atomic::AtomicUsize>,
+    /// Serializes workflow pipeline tasks (a strict discover → deepen → review →
+    /// maintain sequence) across BOTH entry points — the scheduler's event queue
+    /// and direct background runs — so concurrent ready-tasks can't saturate the
+    /// pipe-query/search read gates or race their workspace writes.
+    workflow_run_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl PipeManager {
@@ -3287,6 +3292,7 @@ impl PipeManager {
             fallback_registry: registry,
             event_runs_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             event_runs_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            workflow_run_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -3322,6 +3328,7 @@ impl PipeManager {
             fallback_registry: self.fallback_registry.clone(),
             event_runs_active: self.event_runs_active.clone(),
             event_runs_peak: self.event_runs_peak.clone(),
+            workflow_run_semaphore: self.workflow_run_semaphore.clone(),
         }
     }
 
@@ -4601,8 +4608,29 @@ impl PipeManager {
         // buffer and keep byte-identical logs.
         let acp_diag = (run_agent == "acp").then(new_acp_diagnostics_buffer);
 
+        // Workflow pipeline tasks are a strict sequence; serialize them on the
+        // shared workflow gate (also used by the scheduler's event queue) so a
+        // manual/background run can't overlap a queued workflow run. Use
+        // try_acquire: this path is called with the PipeManager lock held, so
+        // blocking here would hang every /pipes route behind the lock.
+        let workflow_permit = if crate::workflows::workspace::is_task(name)
+            || crate::workflows::pipeline::stage(name).is_some()
+        {
+            match self.workflow_run_semaphore.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "a workflow task is already running; wait for it to finish and retry"
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+
         // Spawn the actual execution in a background task
         tokio::spawn(async move {
+            let _workflow_permit = workflow_permit;
             let started_at = Utc::now();
             let timeout_duration = std::time::Duration::from_secs(pipe_timeout);
 
@@ -6403,6 +6431,7 @@ impl PipeManager {
         let scheduler_run_guard = self.scheduler_run_guard.clone();
         let fallback_registry = self.fallback_registry.clone();
         let fallback_runner = Arc::new(self.scheduler_execution_delegate());
+        let workflow_run_semaphore = self.workflow_run_semaphore.clone();
 
         let handle = tokio::spawn(async move {
             info!("pipe scheduler started (generation {})", generation);
@@ -7237,6 +7266,7 @@ impl PipeManager {
                     let pipe_timeout = config.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
                     let semaphore = execution_semaphore.clone();
                     let event_sem = event_semaphore.clone();
+                    let workflow_sem = workflow_run_semaphore.clone();
                     let event_active = event_runs_active.clone();
                     let event_peak = event_runs_peak.clone();
                     let pipes_dir_for_mark = pipes_dir.clone();
@@ -7307,8 +7337,19 @@ impl PipeManager {
                         // for low latency but still take a permit from a separate,
                         // higher-capacity semaphore so a burst can't spawn
                         // unbounded concurrent agent subprocesses.
+                        // Workflow pipeline tasks are the exception: they are a
+                        // strict sequence (discover → deepen → review → maintain),
+                        // and running them concurrently only saturates the
+                        // pipe-query/search admission gates (503 storms) and races
+                        // their workspace writes (409s). Route them through the
+                        // shared workflow gate — the same one the direct
+                        // background-run path uses — even when event-triggered.
                         let capacity = if !is_event_triggered {
                             &semaphore
+                        } else if crate::workflows::workspace::is_task(&pipe_name)
+                            || crate::workflows::pipeline::stage(&pipe_name).is_some()
+                        {
+                            &workflow_sem
                         } else {
                             &event_sem
                         };
