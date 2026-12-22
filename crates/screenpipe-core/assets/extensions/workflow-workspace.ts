@@ -72,18 +72,27 @@ export function workflowWorkspaceTool(task: string, fileSnapshots = true) {
         const headers = {"Content-Type":"application/json", Authorization:`Bearer ${permissions.pipe_token}`};
         const bounded = AbortSignal.any([signal, AbortSignal.timeout(150_000)]);
         const missingDraft = (ws: any) => `Draft ${JSON.stringify(input.draft_id)} not found. Copy an exact id from these open drafts assigned to you; do not guess or modify identifiers: ${JSON.stringify(Object.values(ws.drafts || {}).filter((d:any)=>d.status === "open" && d.assignee === task).map((d:any)=>({id:d.id,title:d.payload?.title})))}. No changes were saved.`;
+        // Pipe reads share a small semaphore with recording: a 503 carrying
+        // retry_after_ms is transient backpressure, so wait and retry the same
+        // call instead of failing the step on a busy moment.
+        const deadline = Date.now() + 60_000;
         const call = async (path: string, body?: unknown): Promise<any> => {
-          const response = await fetch(new URL(path,base), {headers, redirect:"error",signal:bounded,
-            ...(body === undefined ? {} : {method:"POST",body:JSON.stringify(body)})});
-          const value = await response.json();
-          if (!response.ok) {
-            if (body !== undefined && input.draft_id && value.error === "Draft not found.") {
-              const state = await call(`/workflows/workspace?task=${task}`);
-              throw new Error(missingDraft(state.workspace));
+          for (;;) {
+            const response = await fetch(new URL(path,base), {headers, redirect:"error",signal:bounded,
+              ...(body === undefined ? {} : {method:"POST",body:JSON.stringify(body)})});
+            const value = await response.json();
+            if (response.ok) return value;
+            const retryAfter = Number(value?.retry_after_ms);
+            const backpressure = response.status === 503 && Number.isFinite(retryAfter) && retryAfter > 0;
+            if (!backpressure || Date.now() >= deadline) {
+              if (body !== undefined && input.draft_id && value.error === "Draft not found.") {
+                const state = await call(`/workflows/workspace?task=${task}`);
+                throw new Error(missingDraft(state.workspace));
+              }
+              throw new Error(`${response.status}: ${value.error || "Workflow save failed"}`);
             }
-            throw new Error(`${response.status}: ${value.error || "Workflow save failed"}`);
+            await new Promise((resolve) => setTimeout(resolve, Math.min(retryAfter, deadline - Date.now())));
           }
-          return value;
         };
         let result: any;
         if (input.action === "context") {
@@ -109,7 +118,21 @@ export function workflowWorkspaceTool(task: string, fileSnapshots = true) {
               next:'Read a draft with {"action":"context","draft_id":"exact-id"}, or a saved workflow with {"action":"context","workflow_id":"exact-id"}. These return the full record and outputContract. Do not reconstruct unseen payloads from this index.' };
           }
         } else {
-          result = await call("/workflows/workspace", {...input,task});
+          // Concurrent workflow agents bump the workspace revision between a
+          // read and a write. A 409 "Workspace changed" means nothing was
+          // saved, so re-read once and retry with the fresh revisions instead
+          // of failing the step. Other 409s are real decisions and stay errors.
+          const writeWith = (revision: number, catalogRevision?: number) =>
+            call("/workflows/workspace", {...input, task,
+              expected_revision: revision,
+              ...(Number.isSafeInteger(catalogRevision) ? {catalog_revision: catalogRevision} : {})});
+          try {
+            result = await writeWith(input.expected_revision, input.catalog_revision);
+          } catch (error: any) {
+            if (!/^409: Workspace changed/.test(String(error?.message ?? ""))) throw error;
+            const state = await call(`/workflows/workspace?task=${task}`);
+            result = await writeWith(state.workspace.revision, state.catalogRevision);
+          }
           // A publication receipt confirms one save, not completion of the
           // update. Give the agent fresh queue state after every mutation.
           // Failure to read it must never turn a successful save into an error.

@@ -181,8 +181,10 @@ pub async fn list_pipes(
 
 /// GET /pipes/activity — compact, cursor-paginated execution-backed inventory.
 ///
-/// This intentionally excludes pipes without terminal run history and uses
-/// execution timestamps rather than scheduler watermarks.
+/// Includes in-flight (queued/running) executions as the latest run, with
+/// started_at as last_run_at, so the sidebar reflects runs happening now
+/// instead of a stale finished one. Uses execution timestamps rather than
+/// scheduler watermarks.
 pub async fn get_pipe_activity(
     State(pm): State<SharedPipeManager>,
     Query(query): Query<PipeActivityQuery>,

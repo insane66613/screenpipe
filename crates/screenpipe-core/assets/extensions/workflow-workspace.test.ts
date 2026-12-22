@@ -29,6 +29,24 @@ test("server conflicts are errors, not success text",async()=>{
   server.reload({fetch:()=>Response.json({error:"Workspace changed"},{status:409})});
   await expect(tool.execute("id",{action:"publish",expected_revision:1,catalog_revision:1,draft_id:"a"},new AbortController().signal)).rejects.toThrow("Workspace changed");
 });
+test("a workspace-changed conflict re-reads once and retries with the fresh revision",async()=>{
+  let writes=0;
+  server.reload({fetch:async(req:Request)=>{
+    if(req.method==="POST"){
+      writes++;
+      const body=await req.json();requests.push(body);
+      if(writes===1) return Response.json({error:"Workspace changed. Read context and retry against the current revision."},{status:409});
+      return Response.json({saved:true,revision:body.expected_revision});
+    }
+    return Response.json({workspace:{revision:9,cycle:{status:"running"},drafts:{}},catalogRevision:5,ready:true,canFinish:false});
+  }});
+  const result=await tool.execute("id",{action:"checkpoint",expected_revision:2,note:"progress"},new AbortController().signal);
+  expect(result.isError).not.toBe(true);
+  const writeBodies=requests.filter(r=>r&&r.action==="checkpoint");
+  expect(writeBodies).toHaveLength(2);
+  expect(writeBodies[0].expected_revision).toBe(2);
+  expect(writeBodies[1].expected_revision).toBe(9);
+});
 test("missing capability never falls back to a broad owner token",async()=>{
   writeFileSync(join(dir,".screenpipe-permissions.json"),"{}");
   await expect(tool.execute("id",{action:"context"},new AbortController().signal)).rejects.toThrow("Local recorder capability unavailable");

@@ -470,7 +470,6 @@ impl PipeStore for SqlitePipeStore {
                           COUNT(*) AS execution_count,
                           MAX(id) AS latest_execution_id
                    FROM pipe_executions
-                   WHERE status NOT IN ('queued', 'running')
                    GROUP BY pipe_name
                ) AS latest
                JOIN pipe_executions AS execution
@@ -1431,7 +1430,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_execution_activity_excludes_active_executions() {
+    async fn test_execution_activity_includes_active_executions() {
         let (store, _tmp) = setup_test_store().await;
         let first_run = store
             .create_execution("new-pipe", "manual", "m", None)
@@ -1439,8 +1438,21 @@ mod tests {
             .unwrap();
         store.set_execution_running(first_run, None).await.unwrap();
 
+        // A pipe whose only run is still in flight stays visible, with
+        // started_at as its last-run time, so the sidebar never shows a stale
+        // "hours ago" for a run that is happening now.
         let activity = store.get_execution_activity(20, None).await.unwrap();
-        assert!(activity.is_empty());
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].pipe_name, "new-pipe");
+        assert_eq!(activity[0].execution_count, 1);
+        assert_eq!(activity[0].latest_execution_id, first_run);
+        assert_eq!(activity[0].status, "running");
+        let running_execution = store
+            .get_executions("new-pipe", 1, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(activity[0].last_run_at, running_execution.started_at);
 
         store
             .finish_execution(first_run, "completed", "", "", Some(0), None, None, None)
@@ -1448,7 +1460,6 @@ mod tests {
             .unwrap();
         let activity = store.get_execution_activity(20, None).await.unwrap();
         assert_eq!(activity.len(), 1);
-        assert_eq!(activity[0].pipe_name, "new-pipe");
         assert_eq!(activity[0].execution_count, 1);
         assert_eq!(activity[0].latest_execution_id, first_run);
         let finished_execution = store
@@ -1465,9 +1476,9 @@ mod tests {
         store.set_execution_running(second_run, None).await.unwrap();
         let activity = store.get_execution_activity(20, None).await.unwrap();
         assert_eq!(activity.len(), 1);
-        assert_eq!(activity[0].execution_count, 1);
-        assert_eq!(activity[0].latest_execution_id, first_run);
-        assert_eq!(activity[0].status, "completed");
+        assert_eq!(activity[0].execution_count, 2);
+        assert_eq!(activity[0].latest_execution_id, second_run);
+        assert_eq!(activity[0].status, "running");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -165,6 +165,13 @@ Frame images, thumbnails, text, context and metadata all require the same Bearer
 header as other recording reads. A 401 after omitting that header is an
 authentication error, not missing evidence; retry with the existing scoped token.
 
+Pipe runs share a small read semaphore with recording, so a read can fail fast
+with `503` and a `retry_after_ms` body while capture is prioritized. That is
+transient backpressure, not missing evidence and not a permission problem:
+wait `retry_after_ms` and retry the exact same read a few times (check the
+HTTP code, e.g. `code=$(curl -s -o response.json -w '%{http_code}' ...)` and
+loop while `code` is 503) before treating the endpoint as unavailable.
+
 ## Context Window Protection
 
 Responses can be large. Write curl output to a file (`-o /tmp/sp.json`), check size (`wc -c`), and if over ~5KB read only the first 50-100 lines. Never dump full large responses into context.
