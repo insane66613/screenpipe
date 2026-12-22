@@ -191,6 +191,14 @@ pub fn install_bundled_pipe(pipes_dir: &Path, name: &str) -> Result<bool> {
 /// reported on `pipe_scheduled_run` so the limit's behavior is observable.
 const EVENT_TRIGGERED_CONCURRENCY_LIMIT: usize = 4;
 
+/// Workflow pipeline tasks (active workspace tasks plus the retired pipeline
+/// stages) form a strict sequence and must always share the single workflow
+/// run gate — scheduled, event-triggered, or direct — never the generic
+/// event/scheduled queues.
+fn is_workflow_pipe(name: &str) -> bool {
+    crate::workflows::workspace::is_task(name) || crate::workflows::pipeline::stage(name).is_some()
+}
+
 /// How long an event-run claim is remembered. Claims exist to suppress duplicate
 /// deliveries of one event, so this only has to outlive the delivery window —
 /// a week is generous and keeps the table small.
@@ -4609,13 +4617,11 @@ impl PipeManager {
         let acp_diag = (run_agent == "acp").then(new_acp_diagnostics_buffer);
 
         // Workflow pipeline tasks are a strict sequence; serialize them on the
-        // shared workflow gate (also used by the scheduler's event queue) so a
-        // manual/background run can't overlap a queued workflow run. Use
+        // shared workflow gate (also used by the scheduler) so a manual/
+        // background run can't overlap a scheduled or queued workflow run.
         // try_acquire: this path is called with the PipeManager lock held, so
         // blocking here would hang every /pipes route behind the lock.
-        let workflow_permit = if crate::workflows::workspace::is_task(name)
-            || crate::workflows::pipeline::stage(name).is_some()
-        {
+        let workflow_permit = if is_workflow_pipe(name) {
             match self.workflow_run_semaphore.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
@@ -7337,19 +7343,16 @@ impl PipeManager {
                         // for low latency but still take a permit from a separate,
                         // higher-capacity semaphore so a burst can't spawn
                         // unbounded concurrent agent subprocesses.
-                        // Workflow pipeline tasks are the exception: they are a
-                        // strict sequence (discover → deepen → review → maintain),
-                        // and running them concurrently only saturates the
-                        // pipe-query/search admission gates (503 storms) and races
-                        // their workspace writes (409s). Route them through the
-                        // shared workflow gate — the same one the direct
-                        // background-run path uses — even when event-triggered.
-                        let capacity = if !is_event_triggered {
-                            &semaphore
-                        } else if crate::workflows::workspace::is_task(&pipe_name)
-                            || crate::workflows::pipeline::stage(&pipe_name).is_some()
-                        {
+                        // Workflow pipeline tasks are a strict sequence (discover →
+                        // deepen → review → maintain) and must never overlap —
+                        // whether scheduled, event-triggered, or run directly —
+                        // because concurrency saturates the pipe-query/search
+                        // admission gates (503 storms) and races workspace writes
+                        // (409s). They always take the shared workflow gate.
+                        let capacity = if is_workflow_pipe(&pipe_name) {
                             &workflow_sem
+                        } else if !is_event_triggered {
+                            &semaphore
                         } else {
                             &event_sem
                         };
@@ -9717,6 +9720,19 @@ mod tests {
     use futures::{FutureExt, StreamExt};
     use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn workflow_pipes_always_use_the_shared_workflow_gate() {
+        for name in crate::workflows::workspace::TASKS {
+            assert!(is_workflow_pipe(name), "{name} must be gated");
+        }
+        for name in crate::workflows::pipeline::TASKS {
+            assert!(is_workflow_pipe(name), "retired {name} must be gated");
+        }
+        for name in ["skill-learning", "day-recap", "meeting-summary", "custom-pipe"] {
+            assert!(!is_workflow_pipe(name), "{name} must not be gated");
+        }
+    }
 
     #[test]
     fn acp_timeout_diagnostics_reports_observations_not_diagnoses() {

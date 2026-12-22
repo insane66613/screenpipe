@@ -1772,6 +1772,10 @@ impl DatabaseManager {
     }
 
     pub(crate) fn spawn_startup_integrity_check(&self, database_path: Arc<str>) {
+        // Register the pool for the `screenpipe db recover` path regardless of
+        // whether the boot scan itself runs.
+        let pool = self.startup_integrity_pool();
+        crate::recovery::register_database_pool(std::path::Path::new(&*database_path), &pool);
         // quick_check scans every page: on multi-GB databases it burns minutes
         // of I/O at boot (observed: 154s on a 4.2GB index.sqlite) and starves
         // capture. Skip it for large files — corruption is still caught by
@@ -1787,9 +1791,7 @@ impl DatabaseManager {
                 return;
             }
         }
-        let pool = self.startup_integrity_pool();
         let persistent_failure_hook = self.persistent_failure_hook.clone();
-        crate::recovery::register_database_pool(std::path::Path::new(&*database_path), &pool);
         let timeout = Duration::min(
             Duration::from_secs(self.storage.as_ref().map_or_else(
                 || crate::storage::StorageBudget::default().lifecycle_timeout_secs,

@@ -58,14 +58,17 @@ export default function (pi: ExtensionAPI) {
       });
       const data = await response.json();
       if (response.ok && !data.error) return data;
-      // Only the recorder's explicit backpressure signal (retry_after_ms) is
-      // retried; a bare 503 means the recorder is down, not busy.
+      // Only READS are retried, and only on the recorder's explicit
+      // backpressure signal (503 + retry_after_ms). A write (POST) may have
+      // committed before the 503, so it is never replayed automatically; a
+      // bare 503 means the recorder is down, not busy.
       const retryAfter = Number(data?.retry_after_ms);
-      const backpressure = response.status === 503 && Number.isFinite(retryAfter) && retryAfter > 0;
-      if (!backpressure || Date.now() >= deadline) {
+      const backpressure = body === undefined && response.status === 503
+        && Number.isFinite(retryAfter) && retryAfter > 0;
+      const wait = Math.min(retryAfter, deadline - Date.now());
+      if (!backpressure || wait <= 0) {
         throw new Error("Screenpipe could not complete this operation. No automatic retry.");
       }
-      const wait = Math.min(retryAfter, deadline - Date.now());
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }

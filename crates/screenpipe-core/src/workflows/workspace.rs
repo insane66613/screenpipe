@@ -233,13 +233,15 @@ pub fn apply(ws: &mut Value, task: &str, change: &Change) -> Result<Value, Strin
                 // publish attempt is long gone (lost response, stopped task, or a
                 // conflict that never reached the error handler), and blocking
                 // reject forever would deadlock the cycle on that draft. Guards
-                // written before the timestamp existed count as stale too.
-                let stale = guard["since"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map_or(true, |at| {
+                // written before the timestamp existed (absent `since`) count as
+                // stale; a present-but-malformed timestamp must NOT unlock the
+                // draft — only a parseable, old timestamp does.
+                let stale = match guard["since"].as_str() {
+                    None => true,
+                    Some(s) => chrono::DateTime::parse_from_rfc3339(s).map_or(false, |at| {
                         Utc::now().signed_duration_since(at) >= Duration::hours(24)
-                    });
+                    }),
+                };
                 if !stale {
                     return Err("Publication is waiting for source verification. Keep this draft open and retry publication when the recorder recovers, or hand it off for investigation. A temporary save failure is not evidence against the workflow. Read current context before retrying.".into());
                 }
@@ -715,6 +717,17 @@ mod tests {
         let rejection = change("reject", &ws, Some(id2.clone()), None);
         apply(&mut ws, TASKS[2], &rejection).unwrap();
         assert_eq!(ws["drafts"][&id2]["status"], "rejected");
+        // A malformed timestamp must NOT unlock the draft.
+        let proposal3 = change("propose", &ws, None, Some(TASKS[2]));
+        let id3 = apply(&mut ws, TASKS[0], &proposal3).unwrap()["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ws["drafts"][&id3]["publicationRetry"] =
+            json!({"retryable":true, "since": "not-a-timestamp"});
+        let rejection = change("reject", &ws, Some(id3.clone()), None);
+        assert!(apply(&mut ws, TASKS[2], &rejection).is_err());
+        assert_eq!(ws["drafts"][&id3]["status"], "open");
     }
 
     #[test]

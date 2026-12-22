@@ -168,9 +168,11 @@ authentication error, not missing evidence; retry with the existing scoped token
 Pipe runs share a small read semaphore with recording, so a read can fail fast
 with `503` and a `retry_after_ms` body while capture is prioritized. That is
 transient backpressure, not missing evidence and not a permission problem:
-wait `retry_after_ms` and retry the exact same read a few times (check the
+wait `retry_after_ms` and retry the exact same READ a few times (check the
 HTTP code, e.g. `code=$(curl -s -o response.json -w '%{http_code}' ...)` and
-loop while `code` is 503) before treating the endpoint as unavailable.
+loop while `code` is 503, bounded to a handful of attempts) before treating the
+endpoint as unavailable. Never auto-retry a write (POST) on 503 — the write may
+have committed before the rejection, and replaying it can double-apply.
 
 ## Context Window Protection
 

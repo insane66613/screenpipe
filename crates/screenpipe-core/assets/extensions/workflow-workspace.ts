@@ -74,7 +74,8 @@ export function workflowWorkspaceTool(task: string, fileSnapshots = true) {
         const missingDraft = (ws: any) => `Draft ${JSON.stringify(input.draft_id)} not found. Copy an exact id from these open drafts assigned to you; do not guess or modify identifiers: ${JSON.stringify(Object.values(ws.drafts || {}).filter((d:any)=>d.status === "open" && d.assignee === task).map((d:any)=>({id:d.id,title:d.payload?.title})))}. No changes were saved.`;
         // Pipe reads share a small semaphore with recording: a 503 carrying
         // retry_after_ms is transient backpressure, so wait and retry the same
-        // call instead of failing the step on a busy moment.
+        // READ. Writes are never auto-replayed on 503: the POST may have
+        // committed before the rejection, and replaying it could double-apply.
         const deadline = Date.now() + 60_000;
         const call = async (path: string, body?: unknown): Promise<any> => {
           for (;;) {
@@ -83,15 +84,17 @@ export function workflowWorkspaceTool(task: string, fileSnapshots = true) {
             const value = await response.json();
             if (response.ok) return value;
             const retryAfter = Number(value?.retry_after_ms);
-            const backpressure = response.status === 503 && Number.isFinite(retryAfter) && retryAfter > 0;
-            if (!backpressure || Date.now() >= deadline) {
+            const backpressure = body === undefined && response.status === 503
+              && Number.isFinite(retryAfter) && retryAfter > 0;
+            const wait = Math.min(retryAfter, deadline - Date.now());
+            if (!backpressure || wait <= 0) {
               if (body !== undefined && input.draft_id && value.error === "Draft not found.") {
                 const state = await call(`/workflows/workspace?task=${task}`);
                 throw new Error(missingDraft(state.workspace));
               }
               throw new Error(`${response.status}: ${value.error || "Workflow save failed"}`);
             }
-            await new Promise((resolve) => setTimeout(resolve, Math.min(retryAfter, deadline - Date.now())));
+            await new Promise((resolve) => setTimeout(resolve, wait));
           }
         };
         let result: any;
@@ -129,7 +132,12 @@ export function workflowWorkspaceTool(task: string, fileSnapshots = true) {
           try {
             result = await writeWith(input.expected_revision, input.catalog_revision);
           } catch (error: any) {
-            if (!/^409: Workspace changed/.test(String(error?.message ?? ""))) throw error;
+            // Only checkpoint (a note-only write) is safe to replay on a
+            // "Workspace changed" conflict: it carries no decision. Any other
+            // write was decided against a stale revision — surface the conflict
+            // so the agent re-reads context and re-decides with fresh state
+            // instead of replaying an old decision under new revisions.
+            if (input.action !== "checkpoint" || !/^409: Workspace changed/.test(String(error?.message ?? ""))) throw error;
             const state = await call(`/workflows/workspace?task=${task}`);
             result = await writeWith(state.workspace.revision, state.catalogRevision);
           }
