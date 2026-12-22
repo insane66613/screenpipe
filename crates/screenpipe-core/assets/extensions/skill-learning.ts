@@ -44,16 +44,30 @@ export default function (pi: ExtensionAPI) {
   const inventory = new Map<string, any>();
 
   async function request(path: string, body?: unknown) {
-    const response = await fetch(`${api}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(15_000),
-      redirect: "error",
-    });
-    const data = await response.json();
-    if (!response.ok || data.error) throw new Error("Screenpipe could not complete this operation. No automatic retry.");
-    return data;
+    // The recorder fail-fasts pipe reads with 503 + retry_after_ms while capture
+    // is prioritized; that rejection is transient, so retry it instead of
+    // failing the whole run on a busy moment.
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      const response = await fetch(`${api}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(15_000),
+        redirect: "error",
+      });
+      const data = await response.json();
+      if (response.ok && !data.error) return data;
+      // Only the recorder's explicit backpressure signal (retry_after_ms) is
+      // retried; a bare 503 means the recorder is down, not busy.
+      const retryAfter = Number(data?.retry_after_ms);
+      const backpressure = response.status === 503 && Number.isFinite(retryAfter) && retryAfter > 0;
+      if (!backpressure || Date.now() >= deadline) {
+        throw new Error("Screenpipe could not complete this operation. No automatic retry.");
+      }
+      const wait = Math.min(retryAfter, deadline - Date.now());
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
   }
   async function localFile(name: string, body: string) {
     const output = join(root, "output");

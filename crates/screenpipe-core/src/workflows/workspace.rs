@@ -227,8 +227,22 @@ pub fn apply(ws: &mut Value, task: &str, change: &Change) -> Result<Value, Strin
             {
                 return Err("Review must own this open draft to reject it.".into());
             }
-            if ws["drafts"][key]["publicationRetry"]["retryable"] == true {
-                return Err("Publication is waiting for source verification. Keep this draft open and retry publication when the recorder recovers, or hand it off for investigation. A temporary save failure is not evidence against the workflow. Read current context before retrying.".into());
+            let guard = &ws["drafts"][key]["publicationRetry"];
+            if guard["retryable"] == true {
+                // A guard older than a day is not an in-flight publication: the
+                // publish attempt is long gone (lost response, stopped task, or a
+                // conflict that never reached the error handler), and blocking
+                // reject forever would deadlock the cycle on that draft. Guards
+                // written before the timestamp existed count as stale too.
+                let stale = guard["since"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map_or(true, |at| {
+                        Utc::now().signed_duration_since(at) >= Duration::hours(24)
+                    });
+                if !stale {
+                    return Err("Publication is waiting for source verification. Keep this draft open and retry publication when the recorder recovers, or hand it off for investigation. A temporary save failure is not evidence against the workflow. Read current context before retrying.".into());
+                }
             }
             ws["drafts"][key]["status"] = json!("rejected");
             ws["drafts"][key]["decision"] = json!(change.note);
@@ -331,7 +345,10 @@ pub fn set_publication_retry(
         {
             return false;
         }
-        draft.insert("publicationRetry".into(), json!({"retryable":true}));
+        draft.insert(
+            "publicationRetry".into(),
+            json!({"retryable":true, "since": Utc::now().to_rfc3339()}),
+        );
     } else if draft.remove("publicationRetry").is_none() {
         return false;
     }
@@ -619,7 +636,8 @@ mod tests {
             .unwrap()
             .to_owned();
         // Replay the next model action after a failed source-verification save.
-        ws["drafts"][&id]["publicationRetry"] = json!({"retryable":true});
+        ws["drafts"][&id]["publicationRetry"] =
+            json!({"retryable":true, "since": Utc::now().to_rfc3339()});
         ws["cycle"]["finished"][TASKS[0]] = json!(true);
         ws["cycle"]["finished"][TASKS[3]] = json!(true);
         let before = ws.clone();
@@ -664,6 +682,39 @@ mod tests {
         let rejection = change("reject", &ws, Some(id.clone()), None);
         apply(&mut ws, TASKS[2], &rejection).unwrap();
         assert_eq!(ws["drafts"][&id]["status"], "rejected");
+    }
+
+    #[test]
+    fn stale_publication_guard_expires_so_a_lost_publish_cannot_deadlock_reject() {
+        let mut ws = empty();
+        start(&mut ws, &json!({}));
+        let proposal = change("propose", &ws, None, Some(TASKS[2]));
+        let id = apply(&mut ws, TASKS[0], &proposal).unwrap()["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let version = ws["drafts"][&id]["version"].as_u64().unwrap();
+        assert!(set_publication_retry(&mut ws, version, &id, true));
+        // Fresh guard still blocks reject.
+        let rejection = change("reject", &ws, Some(id.clone()), None);
+        assert!(apply(&mut ws, TASKS[2], &rejection).is_err());
+        // A guard whose publish attempt is over a day old no longer fences the
+        // review decision; the expected_revision check still forces a fresh read.
+        ws["drafts"][&id]["publicationRetry"]["since"] =
+            json!((Utc::now() - Duration::hours(25)).to_rfc3339());
+        let rejection = change("reject", &ws, Some(id.clone()), None);
+        apply(&mut ws, TASKS[2], &rejection).unwrap();
+        assert_eq!(ws["drafts"][&id]["status"], "rejected");
+        // A legacy guard without a timestamp counts as stale as well.
+        let proposal2 = change("propose", &ws, None, Some(TASKS[2]));
+        let id2 = apply(&mut ws, TASKS[0], &proposal2).unwrap()["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ws["drafts"][&id2]["publicationRetry"] = json!({"retryable":true});
+        let rejection = change("reject", &ws, Some(id2.clone()), None);
+        apply(&mut ws, TASKS[2], &rejection).unwrap();
+        assert_eq!(ws["drafts"][&id2]["status"], "rejected");
     }
 
     #[test]

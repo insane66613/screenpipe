@@ -172,6 +172,22 @@ describe("learning context and skill growth", () => {
 
 
 describe("learning run failure and update boundaries", () => {
+  test("retries recorder backpressure (503 with retry_after_ms) instead of failing the run", async () => {
+    const h = await harness(); await h.call("learning_inventory");
+    let reads = 0;
+    globalThis.fetch = (async (url: any) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/search") {
+        reads++;
+        if (reads < 3) return Response.json({ error: "pipe query rejected: too many concurrent pipe queries (recording priority)", retry_after_ms: 5 }, { status: 503 });
+        return Response.json({ data: [{ content: { text: "A person verifies a calendar time before preparing a meeting brief.", timestamp: "2026-01-01T10:00:00Z" } }] });
+      }
+      return Response.json({ results: [] });
+    }) as any;
+    const result = await h.call("learning_context", { source: "activity" });
+    expect(result.isError).not.toBe(true);
+    expect(reads).toBe(3);
+  });
   test("stops further reads and writes after an upstream failure", async () => {
     const h = await harness(); await h.call("learning_inventory"); const evidence = await h.refs();
     globalThis.fetch = (async () => Response.json({ error: "unavailable" }, { status: 503 })) as any;
