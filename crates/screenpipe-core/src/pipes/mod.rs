@@ -2145,14 +2145,23 @@ fn read_store_bin(path: &Path) -> Option<serde_json::Value> {
 /// Falls back to the default preset if `preset_id` is `"default"`.
 /// Creates store.bin with a default preset if it doesn't exist (CLI mode).
 fn resolve_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
-    resolve_preset_inner(pipes_dir, preset_id, false)
+    resolve_preset_with_identity(pipes_dir, preset_id, false).map(|(_, resolved)| resolved)
 }
 
 pub(crate) fn resolve_exact_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
-    resolve_preset_inner(pipes_dir, preset_id, true)
+    resolve_preset_with_identity(pipes_dir, preset_id, true).map(|(_, resolved)| resolved)
 }
 
-fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Option<ResolvedPreset> {
+/// Like [`resolve_preset`], but also returns the stable breaker identity of the
+/// matched entry. For the implicit `"default"` alias this is the concrete
+/// preset id behind the user's default (never the literal `"default"` — an
+/// id-less entry is keyed by `model::provider` so the circuit breaker tracks
+/// the actual destination actually launched, surviving default-preset changes).
+fn resolve_preset_with_identity(
+    pipes_dir: &Path,
+    preset_id: &str,
+    exact: bool,
+) -> Option<(String, ResolvedPreset)> {
     // store.bin lives at ~/.screenpipe/store.bin (sibling of pipes/)
     let store_path = pipes_dir.parent()?.join("store.bin");
 
@@ -2208,13 +2217,13 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         other => other,
     };
 
-    let preset = if !exact && normalized_id == "default" {
+    let (entry_id, preset) = if !exact && normalized_id == "default" {
         // The implicit default follows the user's chat default preset, ACP
         // included: an ACP default resolves with executor "acp" and runs on
         // the desktop ACP runtime (registered as "acp" in the app and CLI).
         // Ordering: the default preset, then the dedicated `pipes` preset,
         // then any other preset.
-        presets
+        let entry = presets
             .iter()
             .find(|p| {
                 p.get("defaultPreset")
@@ -2226,9 +2235,13 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
                     .iter()
                     .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("pipes"))
             })
-            .or_else(|| presets.iter().next())
+            .or_else(|| presets.iter().next())?;
+        (
+            entry.get("id").and_then(|v| v.as_str()).map(str::to_string),
+            entry,
+        )
     } else {
-        presets
+        let entry = presets
             .iter()
             .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(normalized_id))
             // Also try original ID in case user hasn't run migration yet
@@ -2236,8 +2249,16 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
                 presets
                     .iter()
                     .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(preset_id))
-            })
-    }?;
+            })?;
+        (
+            entry
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| Some(normalized_id.to_string())),
+            entry,
+        )
+    };
 
     let is_acp = preset.get("provider").and_then(|value| value.as_str()) == Some("acp");
     let executor_config = if is_acp {
@@ -2309,7 +2330,7 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    Some(ResolvedPreset {
+    let resolved = ResolvedPreset {
         model,
         provider,
         url,
@@ -2317,7 +2338,19 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         prompt,
         executor: is_acp.then(|| "acp".to_string()),
         executor_config,
-    })
+    };
+    // Breaker identity: the concrete preset id when the entry has one; an
+    // id-less entry is keyed by model::provider so the literal "default" alias
+    // never becomes a shared breaker key across different destinations.
+    let identity = entry_id.unwrap_or_else(|| {
+        format!(
+            "{}::{}::{}",
+            resolved.model,
+            resolved.provider.as_deref().unwrap_or(""),
+            resolved.url.as_deref().unwrap_or("")
+        )
+    });
+    Some((identity, resolved))
 }
 
 /// Enumerate the preset IDs currently in `store.bin`, for surfacing in error
@@ -2349,6 +2382,38 @@ fn uses_configured_preset_wildcard(config: &PipeConfig) -> bool {
         .preset
         .iter()
         .any(|preset| preset == CONFIGURED_PRESET_WILDCARD)
+}
+
+/// Outcome of admitting the implicit default preset for a no-`preset:` pipe run.
+enum DefaultPresetAdmission {
+    /// The resolved default destination is cooling down (breaker open) — the
+    /// caller must fail fast WITHOUT launching (zero prompt bytes sent).
+    CoolingDown(String),
+    /// No default preset resolvable — caller keeps the legacy config.model path.
+    NoDefault,
+    /// Admitted: breaker identity, resolved preset, and the probe guard that
+    /// must be held through launch and outcome recording.
+    Admitted(
+        String,
+        ResolvedPreset,
+        preset_fallback::ProbeAdmission,
+    ),
+}
+
+/// Resolve the implicit `"default"` preset once and gate the launch on its
+/// circuit breaker, keyed by the concrete resolved destination. An omitted
+/// `preset:` authorizes ONLY this default route — never any other saved preset.
+fn admit_default_preset(
+    registry: &preset_fallback::PresetFallbackRegistry,
+    pipes_dir: &Path,
+) -> DefaultPresetAdmission {
+    match resolve_preset_with_identity(pipes_dir, "default", false) {
+        Some((identity, resolved)) => match registry.try_admit(&identity) {
+            Some(admission) => DefaultPresetAdmission::Admitted(identity, resolved, admission),
+            None => DefaultPresetAdmission::CoolingDown(identity),
+        },
+        None => DefaultPresetAdmission::NoDefault,
+    }
 }
 
 /// Expand the existing preset fallback chain when it ends in `"*"`.
@@ -2412,6 +2477,12 @@ fn resolve_configured_preset(
 
     while search_floor < max_attempts {
         let (preset_id, index) = registry.pick_preset_with_floor(preset_ids, search_floor)?;
+        // A half-open probe reserved by an in-flight no-preset run on the same
+        // breaker key must not be double-launched by an explicit chain.
+        if registry.probe_reserved(preset_id) {
+            search_floor = index + 1;
+            continue;
+        }
         if let Some(preset) = resolve_preset(pipes_dir, preset_id) {
             return Some(ResolvedPresetChoice {
                 id: preset_id.to_string(),
@@ -4421,6 +4492,9 @@ impl PipeManager {
         write_pid_file(&self.pipes_dir, name, 0);
 
         // Resolve the selected runner and its provider-specific configuration.
+        // For no-preset pipes this also admits the user's default preset through
+        // the circuit breaker; the guard is held through launch and outcome.
+        let mut default_admission: Option<(String, preset_fallback::ProbeAdmission)> = None;
         let (
             run_model,
             run_provider,
@@ -4493,9 +4567,13 @@ impl PipeManager {
                 ),
             }
         } else {
-            // No preset — use user's default preset
-            match resolve_preset(&self.pipes_dir, "default") {
-                Some(resolved) => {
+            // No preset — use user's default preset, gated on its circuit
+            // breaker (keyed by the concrete resolved destination). An omitted
+            // `preset:` authorizes only this default route, never another
+            // saved preset.
+            match admit_default_preset(&self.fallback_registry, &self.pipes_dir) {
+                DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
+                    default_admission = Some((identity, admission));
                     // Workflow tasks keep their configured agent: PiExecutor
                     // applies the workflow model choice (workflows-model.json)
                     // itself, together with the pipeline gates (pending-input
@@ -4517,7 +4595,16 @@ impl PipeManager {
                         resolved.executor_config,
                     )
                 }
-                None => (
+                DefaultPresetAdmission::CoolingDown(identity) => {
+                    remove_pid_file(&self.pipes_dir, name);
+                    self.running.lock().await.remove(name);
+                    return Err(anyhow!(
+                        "pipe '{}': default preset '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                        name,
+                        identity
+                    ));
+                }
+                DefaultPresetAdmission::NoDefault => (
                     config.model.clone(),
                     config.provider.clone(),
                     None,
@@ -4696,6 +4783,8 @@ impl PipeManager {
         let logs_ref = self.logs.clone();
         let store_ref = self.store.clone();
         let on_complete = self.on_run_complete.clone();
+        let fallback_registry_for_task = self.fallback_registry.clone();
+        let default_admission_for_task = default_admission;
         let trigger_for_cb = trigger.to_string();
         let on_output = if config.run_in.is_none() {
             self.on_output_line.clone()
@@ -4961,6 +5050,23 @@ impl PipeManager {
                 }
             };
 
+            // Record the circuit-breaker outcome for no-preset runs, keyed by
+            // the concrete resolved destination — exactly once, after
+            // classification. Skipped on cancellation; the admission guard is
+            // held until the end of this task so the probe reservation covers
+            // launch through outcome recording.
+            if let Some((ref preset_identity, _admission)) = default_admission_for_task {
+                if log.success {
+                    fallback_registry_for_task.record_success(preset_identity);
+                } else if !was_cancelled {
+                    fallback_registry_for_task.record_failure_from_output(
+                        preset_identity,
+                        &log.stderr,
+                        &log.stdout,
+                    );
+                }
+            }
+
             // Write log to disk
             let log_dir = pipes_dir_for_log.join(&log.pipe_name).join("logs");
             let _ = std::fs::create_dir_all(&log_dir);
@@ -5103,6 +5209,9 @@ impl PipeManager {
             let pipe_dir = self.pipes_dir.join(name);
 
             // Resolve preset → model/provider overrides (with fallback support)
+            // For no-preset pipes this also admits the user's default preset
+            // through the circuit breaker; the guard lives until outcome recording.
+            let mut default_admission: Option<(String, preset_fallback::ProbeAdmission)> = None;
             let (
                 run_model,
                 run_provider,
@@ -5232,14 +5341,16 @@ impl PipeManager {
                     }
                 }
             } else {
-                // No preset in pipe config — use the user's default preset
-                // so pipes respect the user's AI settings instead of silently
-                // falling through to screenpipe cloud.
-                match resolve_preset(&self.pipes_dir, "default") {
-                    Some(resolved) => {
+                // No preset in pipe config — use the user's default preset,
+                // gated on its circuit breaker keyed by the concrete resolved
+                // destination. An omitted `preset:` authorizes only this default
+                // route, never another saved preset.
+                match admit_default_preset(&self.fallback_registry, &self.pipes_dir) {
+                    DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
+                        default_admission = Some((identity.clone(), admission));
                         info!(
-                            "pipe '{}': no preset configured, using user's default preset → model={}, provider={:?}",
-                            name, resolved.model, resolved.provider
+                            "pipe '{}': no preset configured, using user's default preset '{}' → model={}, provider={:?}",
+                            name, identity, resolved.model, resolved.provider
                         );
                         (
                             resolved.model,
@@ -5247,13 +5358,22 @@ impl PipeManager {
                             resolved.url,
                             resolved.api_key,
                             resolved.prompt,
-                            None,
+                            Some(identity),
                             None,
                             resolved.executor.unwrap_or_else(|| config.agent.clone()),
                             resolved.executor_config,
                         )
                     }
-                    None => {
+                    DefaultPresetAdmission::CoolingDown(identity) => {
+                        remove_pid_file(&self.pipes_dir, name);
+                        self.running.lock().await.remove(name);
+                        return Err(anyhow!(
+                            "pipe '{}': default preset '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                            name,
+                            identity
+                        ));
+                    }
+                    DefaultPresetAdmission::NoDefault => {
                         // No default preset found — fall back to pipe's own config
                         (
                             config.model.clone(),
@@ -5537,6 +5657,9 @@ impl PipeManager {
                         let _ = store.upsert_scheduler_state(name, classified.success).await;
                     }
 
+                    // Hold the default-preset admission guard through launch and
+                    // outcome recording; dropping it settles the probe reservation.
+                    let _default_admission_guard = &default_admission;
                     // Update circuit breaker state — always record failures
                     // even with a single preset, so the breaker is pre-tripped
                     // when the user adds a fallback preset later.
@@ -6982,6 +7105,12 @@ impl PipeManager {
 
                     // Resolve runner configuration using the same path as manual runs.
                     let preset_ids = effective_preset_ids(&pipes_dir, config);
+                    // For no-preset pipes, the default preset is admitted through
+                    // the circuit breaker; the guard moves into the run task.
+                    let mut scheduler_default_admission: Option<(
+                        String,
+                        preset_fallback::ProbeAdmission,
+                    )> = None;
                     let (
                         model,
                         provider,
@@ -7172,14 +7301,16 @@ impl PipeManager {
                             }
                         }
                     } else {
-                        // No preset in pipe config — use the user's default preset
-                        // so scheduled pipes respect the user's AI settings instead
-                        // of silently falling through to screenpipe cloud.
-                        match resolve_preset(&pipes_dir, "default") {
-                            Some(resolved) => {
+                        // No preset in pipe config — use the user's default preset,
+                        // gated on its circuit breaker keyed by the concrete
+                        // resolved destination. An omitted `preset:` authorizes only
+                        // this default route, never another saved preset.
+                        match admit_default_preset(&fallback_registry, &pipes_dir) {
+                            DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
+                                scheduler_default_admission = Some((identity.clone(), admission));
                                 info!(
-                                    "scheduler: pipe '{}' has no preset configured, using user's default preset → model={}, provider={:?}",
-                                    name, resolved.model, resolved.provider
+                                    "scheduler: pipe '{}' has no preset configured, using user's default preset '{}' → model={}, provider={:?}",
+                                    name, identity, resolved.model, resolved.provider
                                 );
                                 (
                                     resolved.model,
@@ -7189,11 +7320,93 @@ impl PipeManager {
                                     resolved.prompt,
                                     resolved.executor.unwrap_or_else(|| config.agent.clone()),
                                     resolved.executor_config,
-                                    None,
+                                    Some(identity),
                                     None,
                                 )
                             }
-                            None => (
+                            DefaultPresetAdmission::CoolingDown(identity) => {
+                                // Fail fast WITHOUT launching: zero prompt bytes sent.
+                                let message = format!(
+                                    "pipe '{}': default preset '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                                    name, identity
+                                );
+                                warn!("scheduler: {}", message);
+                                let failed_at = Utc::now();
+                                let mut execution_id = None;
+                                if let Some(ref store) = store {
+                                    if let Ok(id) = store
+                                        .create_execution(
+                                            name,
+                                            trigger,
+                                            &config.model,
+                                            config.provider.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        execution_id = Some(id);
+                                        let _ = store
+                                            .finish_execution(
+                                                id,
+                                                "failed",
+                                                "",
+                                                &message,
+                                                None,
+                                                Some("rate_limited"),
+                                                Some(&message),
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    let _ = store.upsert_scheduler_state(name, false).await;
+                                }
+                                {
+                                    let mut logs_guard = logs.lock().await;
+                                    let entry = logs_guard
+                                        .entry(name.clone())
+                                        .or_insert_with(VecDeque::new);
+                                    entry.push_front(PipeRunLog {
+                                        pipe_name: name.clone(),
+                                        started_at: failed_at,
+                                        finished_at: failed_at,
+                                        success: false,
+                                        stdout: String::new(),
+                                        stderr: message,
+                                        acp_diagnostics: None,
+                                    });
+                                    if entry.len() > PIPE_LOG_ACTIVE_KEEP_PER_PIPE {
+                                        entry.pop_back();
+                                    }
+                                }
+                                {
+                                    let mut qr = queued_or_running.lock().await;
+                                    qr.remove(name);
+                                }
+                                if let Some(ref cb) = on_run_complete {
+                                    cb(
+                                        name,
+                                        execution_id,
+                                        trigger,
+                                        false,
+                                        0.0,
+                                        Some("rate_limited"),
+                                    );
+                                }
+                                // The run never happened, so don't let the claim
+                                // suppress the next delivery of this event.
+                                if let (Some((event, key)), Some(store)) =
+                                    (&event_claim, store.as_ref())
+                                {
+                                    if let Err(e) = store.release_event_run(name, event, key).await
+                                    {
+                                        warn!(
+                                            "scheduler: could not release event claim for '{}': {}",
+                                            name, e
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            DefaultPresetAdmission::NoDefault => (
                                 config.model.clone(),
                                 config.provider.clone(),
                                 None,
@@ -7402,6 +7615,7 @@ impl PipeManager {
                     let fallback_event_context = event_triggered.get(name).cloned();
                     let fallback_runner = fallback_runner.clone();
                     let fallback_registry = fallback_registry.clone();
+                    let scheduler_default_admission_task = scheduler_default_admission.take();
                     let max_fallback_attempts = if run_agent == CHAT_DESTINATION_EXECUTOR
                         || is_enterprise_managed(config)
                     {
@@ -7826,6 +8040,9 @@ impl PipeManager {
                             }
                         };
 
+                        // Hold the default-preset admission guard through launch and
+                        // outcome recording; dropping it settles the probe reservation.
+                        let _default_admission_guard = &scheduler_default_admission_task;
                         if let Some(ref preset_id) = active_preset_id {
                             if log.success {
                                 fallback_registry.record_success(preset_id);
@@ -15522,5 +15739,161 @@ Run the scheduled task.
                 "should be queueable after removal"
             );
         }
+    }
+
+    fn write_test_store(base: &Path, presets: serde_json::Value) {
+        std::fs::create_dir_all(base.join("pipes")).unwrap();
+        std::fs::write(
+            base.join("store.bin"),
+            serde_json::to_vec(&serde_json::json!({ "settings": { "aiPresets": presets } })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The implicit "default" resolves to the concrete preset id behind the
+    /// user's default, and that identity — not the literal "default" — is what
+    /// admission and the circuit breaker key.
+    #[test]
+    fn default_preset_resolves_to_concrete_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "chat", "provider": "screenpipe-cloud", "model": "auto" },
+                { "id": "mistral vibe", "provider": "custom", "model": "mistral-5-0-flash", "defaultPreset": true }
+            ]),
+        );
+        let (identity, resolved) =
+            resolve_preset_with_identity(&pipes_dir, "default", false).unwrap();
+        assert_eq!(identity, "mistral vibe");
+        assert_eq!(resolved.model, "mistral-5-0-flash");
+        assert_eq!(resolved.provider.as_deref(), Some("custom"));
+    }
+
+    /// Default selection ordering: defaultPreset first, then the dedicated
+    /// `pipes` preset, then the first entry.
+    #[test]
+    fn default_preset_identity_ordering() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "first", "provider": "custom", "model": "m1" },
+                { "id": "pipes", "provider": "custom", "model": "m2" }
+            ]),
+        );
+        let (identity, _) = resolve_preset_with_identity(&pipes_dir, "default", false).unwrap();
+        assert_eq!(identity, "pipes");
+
+        write_test_store(
+            temp.path(),
+            serde_json::json!([{ "id": "only", "provider": "custom", "model": "m3" }]),
+        );
+        let (identity, _) = resolve_preset_with_identity(&pipes_dir, "default", false).unwrap();
+        assert_eq!(identity, "only");
+    }
+
+    /// An id-less default entry must not be keyed by the literal "default":
+    /// fall back to a model::provider composite identity.
+    #[test]
+    fn default_preset_idless_entry_uses_composite_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([{ "provider": "custom", "model": "m9", "defaultPreset": true }]),
+        );
+        let (identity, resolved) =
+            resolve_preset_with_identity(&pipes_dir, "default", false).unwrap();
+        assert_eq!(identity, "m9::custom::");
+        assert_eq!(resolved.model, "m9");
+    }
+
+    /// A missing store resolves to None (legacy config.model path preserved);
+    /// the identity resolver must not create store.bin itself here.
+    #[test]
+    fn default_preset_missing_store_is_none_without_bootstrap_side_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+        // exact=true never bootstraps; non-exact bootstraps via resolve_preset.
+        assert!(resolve_preset_with_identity(&pipes_dir, "default", true).is_none());
+        assert!(!temp.path().join("store.bin").exists());
+    }
+
+    /// Seam-level proof of the zero-launch gate: after a confirmed rate limit
+    /// on the resolved default destination, admission fails and the caller
+    /// must not launch (no prompt bytes sent). Also proves a no-preset pipe
+    /// keeps an empty fallback chain — an omitted `preset:` never authorizes
+    /// other saved presets.
+    #[test]
+    fn no_preset_pipe_admission_blocks_when_default_cooling_down() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "mistral vibe", "provider": "custom", "model": "mistral-5-0-flash", "defaultPreset": true },
+                { "id": "other", "provider": "custom", "model": "m-other" }
+            ]),
+        );
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+
+        // Consent regression: no-preset, non-managed pipe keeps an empty chain.
+        let pipe_md = "---\nschedule: manual\nenabled: true\nagent: mock\n---\nbody\n";
+        let (config, _) = parse_frontmatter(pipe_md).unwrap();
+        assert!(effective_preset_ids(&pipes_dir, &config).is_empty());
+
+        // Healthy default admits.
+        match admit_default_preset(&registry, &pipes_dir) {
+            DefaultPresetAdmission::Admitted(identity, resolved, _guard) => {
+                assert_eq!(identity, "mistral vibe");
+                assert_eq!(resolved.model, "mistral-5-0-flash");
+            }
+            _ => panic!("healthy default must admit"),
+        }
+
+        // Confirmed transient throttling trips the breaker under the concrete id.
+        assert!(registry.record_failure("mistral vibe", Some("rate_limited")));
+        match admit_default_preset(&registry, &pipes_dir) {
+            DefaultPresetAdmission::CoolingDown(identity) => assert_eq!(identity, "mistral vibe"),
+            _ => panic!("cooling-down default must not be admitted"),
+        }
+    }
+
+    /// Explicit-chain selection must skip a preset whose half-open probe is
+    /// reserved by an in-flight no-preset run (shared breaker key, both
+    /// arrival orders converge on the unreserved preset).
+    #[test]
+    fn explicit_chain_skips_probe_reserved_preset() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "a", "provider": "custom", "model": "m-a", "url": "http://a" },
+                { "id": "b", "provider": "custom", "model": "m-b", "url": "http://b" }
+            ]),
+        );
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        let pipe_md = "---\nschedule: manual\nenabled: true\nagent: mock\npreset:\n  - a\n  - b\n---\nbody\n";
+        let (config, _) = parse_frontmatter(pipe_md).unwrap();
+        let preset_ids = effective_preset_ids(&pipes_dir, &config);
+        assert_eq!(preset_ids, ["a", "b"]);
+
+        // No reservation: picks "a".
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        assert_eq!(choice.id, "a");
+
+        // Reserve a's half-open probe (as a no-preset run would), then the
+        // explicit chain must advance to "b".
+        assert!(registry.record_failure("a", Some("rate_limited")));
+        registry.force_cooldown_elapsed_for_test("a");
+        let _probe = registry.try_admit("a").expect("probe reserved on a");
+        assert!(registry.probe_reserved("a"));
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        assert_eq!(choice.id, "b", "reserved preset must be skipped");
     }
 }

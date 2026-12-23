@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -76,6 +76,12 @@ pub struct PresetBreaker {
     pub failure_count: u32,
     /// Consecutive successes since last recovery (resets backoff).
     pub success_streak: u32,
+    /// Token of the half-open probe currently outstanding for this preset, if
+    /// any. Only one probe is admitted at a time (see
+    /// [`PresetFallbackRegistry::try_admit`]); the token lets a guard settle
+    /// only the reservation it owns. Process-local: cleared on load.
+    #[serde(default)]
+    pub probe_token: Option<u64>,
 }
 
 impl Default for PresetBreaker {
@@ -86,6 +92,7 @@ impl Default for PresetBreaker {
             cooldown_until: 0,
             failure_count: 0,
             success_streak: 0,
+            probe_token: None,
         }
     }
 }
@@ -110,6 +117,7 @@ impl PresetBreaker {
         self.reason = Some(reason);
         self.failure_count += 1;
         self.success_streak = 0;
+        self.probe_token = None;
 
         let base = reason.base_cooldown();
         let multiplier = 2u64.pow((self.failure_count - 1).min(6)); // cap at 2^6 = 64x
@@ -129,6 +137,7 @@ impl PresetBreaker {
     /// Record a success. After 5 consecutive successes, reset backoff.
     pub fn record_success(&mut self) {
         self.state = BreakerState::Closed;
+        self.probe_token = None;
         self.success_streak += 1;
         if self.success_streak >= 5 {
             self.failure_count = 0;
@@ -169,8 +178,9 @@ impl Default for PersistedState {
 
 /// Global circuit breaker registry. Thread-safe, persists to disk.
 pub struct PresetFallbackRegistry {
-    state: Mutex<PersistedState>,
+    state: Arc<Mutex<PersistedState>>,
     persist_path: PathBuf,
+    next_probe_token: std::sync::atomic::AtomicU64,
 }
 
 impl PresetFallbackRegistry {
@@ -179,15 +189,21 @@ impl PresetFallbackRegistry {
         let persist_path = screenpipe_dir.join("ai_preset_fallback.json");
         let state = Self::load(&persist_path);
         Self {
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
             persist_path,
+            next_probe_token: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
     fn load(path: &Path) -> PersistedState {
         match std::fs::read_to_string(path) {
-            Ok(content) => match serde_json::from_str(&content) {
-                Ok(state) => {
+            Ok(content) => match serde_json::from_str::<PersistedState>(&content) {
+                Ok(mut state) => {
+                    // Probe reservations are process-local: a crash must not leave
+                    // a persisted outstanding probe that blocks all future probes.
+                    for breaker in state.presets.values_mut() {
+                        breaker.probe_token = None;
+                    }
                     debug!("loaded preset fallback state from {:?}", path);
                     state
                 }
@@ -209,10 +225,14 @@ impl PresetFallbackRegistry {
     /// (they're fire-and-forget), but a `warn!` makes the failure observable
     /// instead of invisible — same lesson as the store.bin wipe fix.
     fn persist(&self, state: &PersistedState) {
-        if let Err(e) = self.try_persist(state) {
+        Self::persist_state(&self.persist_path, state);
+    }
+
+    fn persist_state(persist_path: &Path, state: &PersistedState) {
+        if let Err(e) = Self::try_persist_to(persist_path, state) {
             warn!(
                 "failed to persist preset fallback state to {:?}: {}",
-                self.persist_path, e
+                persist_path, e
             );
         }
     }
@@ -221,12 +241,12 @@ impl PresetFallbackRegistry {
     /// Every failure mode (serialize, write, rename) is surfaced as an error
     /// rather than dropped. On a failed rename the temp file is removed so a
     /// stale `.json.tmp` can't linger next to the real state.
-    fn try_persist(&self, state: &PersistedState) -> std::io::Result<()> {
-        let tmp = self.persist_path.with_extension("json.tmp");
+    fn try_persist_to(persist_path: &Path, state: &PersistedState) -> std::io::Result<()> {
+        let tmp = persist_path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(state)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(&tmp, &json)?;
-        if let Err(e) = std::fs::rename(&tmp, &self.persist_path) {
+        if let Err(e) = std::fs::rename(&tmp, persist_path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
@@ -275,7 +295,9 @@ impl PresetFallbackRegistry {
                 changed = true;
             }
 
-            if !breaker.should_skip() {
+            let probe_reserved =
+                breaker.state == BreakerState::HalfOpen && breaker.probe_token.is_some();
+            if !breaker.should_skip() && !probe_reserved {
                 if changed {
                     self.persist(&state);
                 }
@@ -289,7 +311,87 @@ impl PresetFallbackRegistry {
 
         // Everything from `floor` is in cooldown — use the floor preset anyway
         // (best effort) so the run still attempts the next, untried slot.
-        presets.get(floor).map(|id| (id.as_str(), floor))
+        // Exception: never return a preset whose half-open probe is reserved by
+        // another in-flight run — the floor fallback must not bypass the
+        // single-probe reservation.
+        presets.get(floor).and_then(|id| {
+            let reserved = state
+                .presets
+                .get(id.as_str())
+                .map(|b| b.state == BreakerState::HalfOpen && b.probe_token.is_some())
+                .unwrap_or(false);
+            if reserved {
+                None
+            } else {
+                Some((id.as_str(), floor))
+            }
+        })
+    }
+
+    /// Atomic admission for a single preset launch (used by pipes with no
+    /// explicit `preset:` chain, which resolve the user's default preset).
+    ///
+    /// Under one lock: expired cooldowns transition to half-open; an OPEN
+    /// breaker in cooldown blocks admission; a HALF_OPEN breaker admits
+    /// exactly one probe (recorded via `probe_outstanding`) and blocks
+    /// concurrent callers until the probe settles. Returns `None` when the
+    /// preset must not be launched right now — the caller must fail fast
+    /// without sending any prompt bytes.
+    pub fn try_admit(&self, preset_id: &str) -> Option<ProbeAdmission> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let breaker = state.presets.entry(preset_id.to_string()).or_default();
+        let changed = breaker.check_recovery();
+        let blocked = breaker.should_skip()
+            || (breaker.state == BreakerState::HalfOpen && breaker.probe_token.is_some());
+        if blocked {
+            if changed {
+                self.persist(&state);
+            }
+            return None;
+        }
+        let token = if breaker.state == BreakerState::HalfOpen {
+            let token = self.next_probe_token.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            breaker.probe_token = Some(token);
+            self.persist(&state);
+            debug!(
+                "circuit breaker: probe admitted for preset '{}' (token {})",
+                preset_id, token
+            );
+            Some(token)
+        } else {
+            if changed {
+                self.persist(&state);
+            }
+            None
+        };
+        Some(ProbeAdmission {
+            state: self.state.clone(),
+            preset_id: preset_id.to_string(),
+            token,
+            persist_path: self.persist_path.clone(),
+        })
+    }
+
+    /// Test helper: force a breaker's cooldown into the past so the next
+    /// admission transitions it to half-open.
+    #[cfg(test)]
+    pub fn force_cooldown_elapsed_for_test(&self, preset_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = state.presets.get_mut(preset_id) {
+            b.cooldown_until = 0;
+        }
+    }
+
+    /// Non-consuming check: is this preset's half-open probe reserved by an
+    /// in-flight run? Used by explicit-chain selection so it cannot bypass a
+    /// reservation made by a no-preset run sharing the same breaker key.
+    pub fn probe_reserved(&self, preset_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .presets
+            .get(preset_id)
+            .map(|b| b.state == BreakerState::HalfOpen && b.probe_token.is_some())
+            .unwrap_or(false)
     }
 
     /// Record a successful execution for a preset.
@@ -462,6 +564,33 @@ pub fn parse_preset_list(value: &serde_json::Value) -> Vec<String> {
             .map(|s| s.to_string())
             .collect(),
         _ => vec![],
+    }
+}
+
+/// RAII guard for a half-open probe admitted via
+/// [`PresetFallbackRegistry::try_admit`]. Holding it reserves the single probe
+/// slot through launch and outcome recording; dropping it settles the
+/// reservation (cancellation, pre-launch failure) so the breaker cannot get
+/// stuck. `record_success`/`trip` also settle it on outcome.
+pub struct ProbeAdmission {
+    state: Arc<Mutex<PersistedState>>,
+    preset_id: String,
+    token: Option<u64>,
+    persist_path: PathBuf,
+}
+
+impl Drop for ProbeAdmission {
+    fn drop(&mut self) {
+        // Settle only the reservation this guard owns: a late result from an
+        // older run must not clear a newer probe's token.
+        let Some(token) = self.token else { return };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(breaker) = state.presets.get_mut(&self.preset_id) {
+            if breaker.probe_token == Some(token) {
+                breaker.probe_token = None;
+                PresetFallbackRegistry::persist_state(&self.persist_path, &state);
+            }
+        }
     }
 }
 
@@ -685,11 +814,165 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // ensure the parent does not exist
         let registry = PresetFallbackRegistry::new(&dir);
 
-        let err = registry
-            .try_persist(&PersistedState::default())
-            .expect_err("persist into a missing directory must error");
+        let err = PresetFallbackRegistry::try_persist_to(
+            &dir.join("ai_preset_fallback.json"),
+            &PersistedState::default(),
+        )
+        .expect_err("persist into a missing directory must error");
         // And no stray temp file should be left behind.
         assert!(!dir.join("ai_preset_fallback.json.tmp").exists());
         drop(err);
+    }
+
+    /// Admission for a closed preset is always granted and needs no probe slot.
+    #[test]
+    fn test_try_admit_closed_preset_grants_without_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        let a1 = registry.try_admit("p").expect("closed preset admits");
+        let a2 = registry.try_admit("p").expect("closed preset admits concurrently");
+        drop(a1);
+        drop(a2);
+    }
+
+    /// An open breaker in cooldown blocks admission (zero-prompt-bytes gate).
+    #[test]
+    fn test_try_admit_open_breaker_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        assert!(registry.try_admit("p").is_none(), "open breaker must block");
+    }
+
+    /// After cooldown expiry exactly one half-open probe is admitted; a second
+    /// concurrent caller is blocked; dropping the guard (cancellation /
+    /// pre-launch failure) settles the reservation so a later caller can probe.
+    #[test]
+    fn test_try_admit_half_open_single_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        // Force cooldown into the past so check_recovery moves to half-open.
+        {
+            let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let b = state.presets.get_mut("p").unwrap();
+            b.cooldown_until = now_epoch().saturating_sub(1);
+        }
+        let probe = registry
+            .try_admit("p")
+            .expect("first half-open probe admitted");
+        assert!(registry.probe_reserved("p"));
+        assert!(
+            registry.try_admit("p").is_none(),
+            "concurrent probe must be blocked"
+        );
+        // pick_preset_with_floor shares the reservation: half-open + outstanding
+        // probe is skipped, so explicit-list runs don't double-probe.
+        let presets = vec!["p".to_string(), "other".to_string()];
+        let (picked, _) = registry.pick_preset(&presets).expect("falls to next slot");
+        assert_eq!(picked, "other");
+        drop(probe);
+        assert!(
+            registry.try_admit("p").is_some(),
+            "dropping the guard settles the probe reservation"
+        );
+    }
+
+    /// Outcome recording settles the probe: a successful probe closes the
+    /// breaker and clears the outstanding flag.
+    #[test]
+    fn test_record_success_settles_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        {
+            let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.presets.get_mut("p").unwrap().cooldown_until =
+                now_epoch().saturating_sub(1);
+        }
+        let _probe = registry.try_admit("p").expect("probe admitted");
+        registry.record_success("p");
+        let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let b = state.presets.get("p").unwrap();
+        assert_eq!(b.state, BreakerState::Closed);
+        assert_eq!(b.probe_token, None);
+    }
+
+    /// Old persisted state without `probe_outstanding` still deserializes.
+    #[test]
+    fn test_probe_outstanding_defaults_on_legacy_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ai_preset_fallback.json"),
+            r#"{"version":1,"presets":{"p":{"state":"half_open","reason":"timeout","cooldown_until":0,"failure_count":1,"success_streak":0,"probe_token":7}}}"#,
+        )
+        .unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        // A persisted outstanding probe from a crashed process must not block
+        // probes after restart: load() clears process-local reservations.
+        assert!(!registry.probe_reserved("p"));
+        let probe = registry.try_admit("p").expect("half-open admits one probe");
+        assert!(registry.try_admit("p").is_none());
+        drop(probe);
+    }
+
+    /// The floor fallback must not return a preset whose probe is reserved.
+    #[test]
+    fn test_floor_fallback_respects_reserved_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("a", Some("rate_limited")));
+        {
+            let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.presets.get_mut("a").unwrap().cooldown_until =
+                now_epoch().saturating_sub(1);
+        }
+        let _probe = registry.try_admit("a").expect("probe admitted");
+        // Single-slot chain [a]: scan skips the reserved half-open breaker and
+        // the floor fallback must NOT return "a" anyway.
+        let presets = vec!["a".to_string()];
+        assert!(registry.pick_preset(&presets).is_none());
+    }
+
+    /// Stale settlement: a guard holding an old token must not clear a newer
+    /// probe's reservation.
+    #[test]
+    fn test_stale_guard_does_not_clear_newer_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        {
+            let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.presets.get_mut("p").unwrap().cooldown_until =
+                now_epoch().saturating_sub(1);
+        }
+        let stale = registry.try_admit("p").expect("first probe");
+        let stale_token = stale.token;
+        // Simulate the first probe's outcome tripping the breaker, then a new
+        // cooldown expiring and a second probe being admitted.
+        drop(stale);
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        {
+            let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.presets.get_mut("p").unwrap().cooldown_until =
+                now_epoch().saturating_sub(1);
+        }
+        let fresh = registry.try_admit("p").expect("second probe admitted");
+        assert_ne!(stale_token, fresh.token);
+        // Forge a stale guard with the old token and drop it: the fresh probe's
+        // reservation must survive.
+        let forged = ProbeAdmission {
+            state: registry.state.clone(),
+            preset_id: "p".to_string(),
+            token: stale_token,
+            persist_path: dir.path().join("ai_preset_fallback.json"),
+        };
+        drop(forged);
+        assert!(
+            registry.probe_reserved("p"),
+            "stale guard must not clear the newer probe reservation"
+        );
+        drop(fresh);
+        assert!(!registry.probe_reserved("p"));
     }
 }
