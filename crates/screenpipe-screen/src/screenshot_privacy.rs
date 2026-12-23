@@ -4,7 +4,8 @@
 
 //! Window policies constrain returned pixels, not just frame metadata. macOS
 //! and Windows capture the display and redact confirmed excluded regions before
-//! preview, OCR, or persistence; Linux composes allowed window surfaces. Cached
+//! preview, OCR, or persistence. Strict Windows capture and Linux compose
+//! allowed window surfaces. Cached
 //! macOS frames retain their producer policy and validated scene; event
 //! handling never reauthorizes those pixels against a later desktop or uses an
 //! unredacted fallback.
@@ -35,6 +36,8 @@ mod linux;
 mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) mod stream;
+#[cfg(any(target_os = "windows", test))]
+mod strict_windows;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -308,7 +311,9 @@ pub(super) fn window_allowed(
     pid: i32,
 ) -> bool {
     if app.is_empty() {
-        return !filters.is_ignored("", title) && !filters.is_title_suggesting_blocked_url(title);
+        return !filters.requires_verified_capture()
+            && !filters.is_ignored("", title)
+            && !filters.is_title_suggesting_blocked_url(title);
     }
     filters.is_valid(app, title)
         && !filters.is_title_suggesting_blocked_url(title)
@@ -359,6 +364,17 @@ mod tests {
 
         let with_ignore = WindowFilters::new(&["::Secret".into()], &["Editor".into()], &[]);
         assert!(!window_allowed(&with_ignore, None, "", "Secret", 1));
+    }
+
+    #[test]
+    fn strict_capture_privacy_masks_windows_with_unverified_apps() {
+        let default = WindowFilters::new(&["PrivateApp".into()], &[], &[]);
+        let strict = default.clone().with_strict_capture_privacy(true);
+        assert!(window_allowed(&default, None, "", "Visible", 1));
+        assert!(!window_allowed(&strict, None, "", "Visible", 1));
+        assert!(!window_allowed(&strict, None, "PrivateApp", "Visible", 1));
+        assert!(window_allowed(&strict, None, "Editor", "Visible", 1));
+        assert!(!strict.with_streaming_mode(true).streaming_mode());
     }
 
     #[test]
