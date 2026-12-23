@@ -159,15 +159,29 @@ pub fn get_pipe_permissions(extensions: &axum::http::Extensions) -> Option<&Arc<
 
 /// Backpressure middleware: limits concurrent DB queries from pipes.
 ///
-/// If a request comes from a pipe (has PipePermissions in extensions) and all
-/// semaphore permits are taken, returns 503 immediately instead of queueing.
+/// Active pipe reads stay capped at 3 permits (recording priority). A request
+/// that finds all permits taken waits in a small bounded queue (capped waiters,
+/// 2s admission deadline) instead of failing instantly — a single agent firing
+/// several parallel reads frees a permit within seconds, so the wait absorbs
+/// self-inflicted bursts without admitting more concurrent DB work. Requests
+/// that exhaust the waiters or the deadline get 503 with retry_after_ms.
 /// Also enforces a per-query timeout so a single slow pipe query can't hold
 /// a permit forever. User/app requests bypass this entirely.
 /// Workflow mutations coordinate authenticated source requests back into this
 /// router. Give that orchestration its own deadline without reserving a query
 /// slot; each nested source request still acquires a permit and has a 30s limit.
+#[derive(Clone)]
+pub struct PipeBackpressure {
+    pub active: Arc<Semaphore>,
+    pub waiters: Arc<Semaphore>,
+}
+
+/// Bounded queue: max waiters and admission wait for a pipe read permit.
+const PIPE_QUERY_MAX_WAITERS: usize = 8;
+const PIPE_QUERY_ADMIT_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
 pub async fn pipe_backpressure_layer(
-    State(query_semaphore): State<Arc<Semaphore>>,
+    State(backpressure): State<PipeBackpressure>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
@@ -193,18 +207,20 @@ pub async fn pipe_backpressure_layer(
     // and persistence. Do not apply this budget to the underlying DB queries.
     let timeout_secs = if is_workflow_mutation { 150 } else { 30 };
 
-    // Try to acquire a permit — don't block, fail fast. The coordinator must
+    // Try to acquire a permit. Active concurrency stays capped at 3; a request
+    // that finds the cap full waits in a bounded queue (max 8 waiters, 2s
+    // admission deadline) and only then gets 503. The coordinator must
     // not consume capacity needed by its own source-verification requests.
     let permit = if is_workflow_mutation {
         None
     } else {
-        Some(match query_semaphore.try_acquire_owned() {
-            Ok(permit) => permit,
+        let _waiter = match backpressure.waiters.clone().try_acquire_owned() {
+            Ok(waiter) => waiter,
             Err(_) => {
                 tracing::warn!(
                     pipe = %pipe_name,
                     path = %req.uri().path(),
-                    "pipe query rejected: too many concurrent pipe queries (recording priority)"
+                    "pipe query rejected: too many waiting pipe queries (recording priority)"
                 );
                 return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -215,7 +231,30 @@ pub async fn pipe_backpressure_layer(
             )
                 .into_response();
             }
-        })
+        };
+        match tokio::time::timeout(
+            PIPE_QUERY_ADMIT_WAIT,
+            backpressure.active.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Some(permit),
+            _ => {
+                tracing::warn!(
+                    pipe = %pipe_name,
+                    path = %req.uri().path(),
+                    "pipe query rejected: no permit within the admission wait (recording priority)"
+                );
+                return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "error": "too many concurrent pipe queries — recording takes priority, retry later",
+                    "retry_after_ms": 1000
+                })),
+            )
+                .into_response();
+            }
+        }
     };
 
     let response =
@@ -273,7 +312,10 @@ mod tests {
     fn pipe_router(router: Router, permits: &Arc<Semaphore>) -> Router {
         router
             .layer(middleware::from_fn_with_state(
-                permits.clone(),
+                PipeBackpressure {
+                    active: permits.clone(),
+                    waiters: Arc::new(Semaphore::new(PIPE_QUERY_MAX_WAITERS)),
+                },
                 pipe_backpressure_layer,
             ))
             // Production installs this extension only after checking permissions.
@@ -466,7 +508,10 @@ mod tests {
                 }),
             )
             .layer(middleware::from_fn_with_state(
-                permits,
+                PipeBackpressure {
+                    active: permits,
+                    waiters: Arc::new(Semaphore::new(PIPE_QUERY_MAX_WAITERS)),
+                },
                 pipe_backpressure_layer,
             ));
         let response = app

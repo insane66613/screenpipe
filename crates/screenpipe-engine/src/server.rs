@@ -186,8 +186,12 @@ pub struct AppState {
     /// this gate; misses return 503 when the pool-derived budget is occupied.
     pub search_query_semaphore: Arc<tokio::sync::Semaphore>,
     /// Limits concurrent pipe DB queries to prevent pipes from starving recording.
-    /// When all permits are taken, pipe requests get 503 instead of queueing.
+    /// When all permits are taken, pipe requests wait briefly (bounded queue) and
+    /// then get 503; recording writes are unaffected.
     pub pipe_query_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Caps how many pipe requests may wait for a `pipe_query_semaphore` permit.
+    /// Beyond this, requests fail fast with 503 as before.
+    pub pipe_query_waiter_semaphore: Arc<tokio::sync::Semaphore>,
     /// Enable PII removal from text content
     pub pii_removal_scope: screenpipe_core::pii_removal::PiiRemovalScope,
     /// Cloud search client for hybrid local + cloud queries
@@ -921,8 +925,10 @@ impl SCServer {
             // (typical when search results load all thumbnails at once).
             frame_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
             // Limit pipe queries to 3 concurrent — protects recording from pipe overload.
-            // Pipes get 503 when all permits are taken; recording writes are unaffected.
+            // Pipes get a short bounded wait (capped waiters) and then 503; recording
+            // writes are unaffected.
             pipe_query_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
+            pipe_query_waiter_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             hot_frame_cache,
             archive_state: crate::archive::ArchiveState::new(),
             retention_state: crate::retention::RetentionState::new(),
@@ -1634,7 +1640,10 @@ impl SCServer {
                 crate::routes::search::storage_snapshot_middleware,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                app_state.pipe_query_semaphore.clone(),
+                crate::pipe_permissions_middleware::PipeBackpressure {
+                    active: app_state.pipe_query_semaphore.clone(),
+                    waiters: app_state.pipe_query_waiter_semaphore.clone(),
+                },
                 crate::pipe_permissions_middleware::pipe_backpressure_layer,
             ))
             .layer(axum::middleware::from_fn_with_state(
