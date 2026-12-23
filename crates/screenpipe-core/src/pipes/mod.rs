@@ -2481,30 +2481,34 @@ fn resolve_configured_preset(
 
     while search_floor < max_attempts {
         let (preset_id, index) = registry.pick_preset_with_floor(preset_ids, search_floor)?;
-        // Atomic admission on the same breaker key as no-preset runs: a
-        // half-open probe already reserved by an in-flight run blocks this
-        // pick (advance the floor); an unreserved half-open slot is reserved
-        // here and the guard travels with the choice through execution.
-        let admission = match registry.try_admit(preset_id) {
+        // Resolve the concrete destination identity FIRST (an alias like
+        // "default" must not become a breaker key), then admit on that
+        // identity: a half-open probe reserved by an in-flight run on the same
+        // destination blocks this pick (advance the floor); an unreserved
+        // half-open slot is reserved here and the guard travels with the choice.
+        let Some((identity, preset)) = resolve_preset_with_identity(pipes_dir, preset_id, false)
+        else {
+            warn!(
+                "configured preset '{}' no longer exists; trying the next fallback slot",
+                preset_id
+            );
+            search_floor = index + 1;
+            continue;
+        };
+        let admission = match registry.try_admit(&identity) {
             Some(admission) => Some(admission),
             None => {
+                // Cooling down or probe reserved by another in-flight run.
                 search_floor = index + 1;
                 continue;
             }
         };
-        if let Some(preset) = resolve_preset(pipes_dir, preset_id) {
-            return Some(ResolvedPresetChoice {
-                id: preset_id.to_string(),
-                index,
-                preset,
-                admission,
-            });
-        }
-        warn!(
-            "configured preset '{}' no longer exists; trying the next fallback slot",
-            preset_id
-        );
-        search_floor = index + 1;
+        return Some(ResolvedPresetChoice {
+            id: identity,
+            index,
+            preset,
+            admission,
+        });
     }
 
     None
@@ -4546,16 +4550,35 @@ impl PipeManager {
                 Some(cloud.executor_config),
             )
         } else if let Some(preset_id) = config.preset.first() {
-            match resolve_preset(&self.pipes_dir, preset_id) {
-                Some(resolved) => (
-                    resolved.model,
-                    resolved.provider,
-                    resolved.url,
-                    resolved.api_key,
-                    resolved.prompt,
-                    resolved.executor.unwrap_or_else(|| config.agent.clone()),
-                    resolved.executor_config,
-                ),
+            match resolve_preset_with_identity(&self.pipes_dir, preset_id, false) {
+                Some((identity, resolved)) => {
+                    // Admit the concrete destination through the breaker so an
+                    // explicit background run can't launch while a no-preset
+                    // run holds its probe reservation.
+                    match self.fallback_registry.try_admit(&identity) {
+                        Some(admission) => {
+                            default_admission = Some((identity, admission));
+                            (
+                                resolved.model,
+                                resolved.provider,
+                                resolved.url,
+                                resolved.api_key,
+                                resolved.prompt,
+                                resolved.executor.unwrap_or_else(|| config.agent.clone()),
+                                resolved.executor_config,
+                            )
+                        }
+                        None => {
+                            remove_pid_file(&self.pipes_dir, name);
+                            self.running.lock().await.remove(name);
+                            return Err(anyhow!(
+                                "pipe '{}': preset '{}' is cooling down after provider rate limiting (circuit breaker open or probe reserved); run not launched",
+                                name,
+                                identity
+                            ));
+                        }
+                    }
+                }
                 None if is_enterprise_managed(&config) => {
                     remove_pid_file(&self.pipes_dir, name);
                     let mut running = self.running.lock().await;
@@ -5346,7 +5369,7 @@ impl PipeManager {
                             format!("available presets: {}", available.join(", "))
                         };
                         let error = anyhow!(
-                            "pipe '{}': none of the configured presets from fallback slot {} onward exist in settings — {}. \
+                            "pipe '{}': no usable preset from fallback slot {} onward — presets missing in settings ({}) or all cooling down / probe-reserved by in-flight runs (circuit breaker). \
                              Set one of those in the pipe's `preset:` field or create the missing preset.",
                             name,
                             retry_depth + 1,
@@ -15932,5 +15955,50 @@ Run the scheduled task.
         drop(choice);
         drop(choice2);
         assert!(!registry.probe_reserved("a"), "guards settle on drop");
+    }
+
+    /// Mixed paths share one breaker key: an explicit chain containing the
+    /// "default" alias must admit on the concrete destination behind it, so a
+    /// no-preset run holding that destination's probe blocks the explicit run.
+    #[test]
+    fn explicit_default_alias_admits_on_concrete_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "a", "provider": "custom", "model": "m-a", "defaultPreset": true },
+                { "id": "b", "provider": "custom", "model": "m-b" }
+            ]),
+        );
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        let pipe_md = "---
+schedule: manual
+enabled: true
+agent: mock
+preset:
+  - default
+  - b
+---
+body
+";
+        let (config, _) = parse_frontmatter(pipe_md).unwrap();
+        let preset_ids = effective_preset_ids(&pipes_dir, &config);
+        assert_eq!(preset_ids, ["default", "b"]);
+
+        // Explicit chain resolves "default" -> "a" and admits on "a".
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        assert_eq!(choice.id, "a", "alias must resolve to the concrete id");
+        drop(choice);
+
+        // Trip "a" and let its cooldown expire; a no-preset run reserves the
+        // half-open probe on "a"...
+        assert!(registry.record_failure("a", Some("rate_limited")));
+        registry.force_cooldown_elapsed_for_test("a");
+        let _probe = registry.try_admit("a").expect("no-preset probe on a");
+        assert!(registry.probe_reserved("a"));
+        // ...so the explicit [default, b] chain skips "a" and admits "b".
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        assert_eq!(choice.id, "b", "must skip the alias whose destination is reserved");
     }
 }
