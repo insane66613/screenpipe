@@ -418,7 +418,7 @@ pub(super) async fn capture_filtered(
     filters: &WindowFilters,
     sources: ExclusionSources,
     excluded_ids: &[u32],
-    _fresh: bool,
+    fresh: bool,
     _snapshot_max_width: u32,
 ) -> Result<super::CapturedPixels> {
     let privacy = monitor.privacy_session();
@@ -456,6 +456,7 @@ pub(super) async fn capture_filtered(
             match monitor
                 .capture_gpu_frame_streaming(
                     geometry.clone(),
+                    fresh,
                     latest_masks,
                     _snapshot_max_width,
                     permit,
@@ -489,6 +490,14 @@ pub(super) async fn capture_filtered(
                     }
                     return Ok(pixels);
                 }
+                Err(error) if error.is::<crate::wgc_capture::NoNewObservation>() => {
+                    tracing::debug!(
+                        monitor_id = monitor.id(),
+                        screenshot_outcome = "withheld",
+                        "quiet WGC display has no new observation"
+                    );
+                    return Err(error);
+                }
                 Err(error) => tracing::warn!(
                     monitor_id = monitor.id(),
                     %error,
@@ -511,6 +520,7 @@ pub(super) async fn capture_filtered(
                     sources,
                     excluded_ids,
                     permit,
+                    fresh,
                 )
                 .await
             }
@@ -525,8 +535,16 @@ pub(super) async fn capture_filtered(
             );
             return fallback;
         }
-        return capture_streaming_cpu(monitor, geometry, filters, sources, excluded_ids, permit)
-            .await;
+        return capture_streaming_cpu(
+            monitor,
+            geometry,
+            filters,
+            sources,
+            excluded_ids,
+            permit,
+            fresh,
+        )
+        .await;
     }
     let geometry = monitor.streaming_geometry();
     let filters = filters.clone();
@@ -599,14 +617,19 @@ async fn capture_streaming_cpu(
     sources: ExclusionSources,
     excluded_ids: &[u32],
     permit: tokio::sync::OwnedSemaphorePermit,
+    fresh: bool,
 ) -> Result<super::CapturedPixels> {
     // Hold the gate permit in this async frame; every blocking stage below is
     // bounded, so on timeout the frame returns and the permit is released
     // instead of leaking into an uncancellable worker.
     let _permit = permit;
+    // Merge of upstream #8262 (require a new Windows observation) with this
+    // branch's fail-closed gate: the freshness request is honoured *and* the
+    // wait for the recorder stays bounded, so a stuck recorder fails the frame
+    // closed instead of holding the permit forever.
     let candidate = tokio::time::timeout(
         Duration::from_secs(10),
-        monitor.capture_native_frame_at_geometry(Some(geometry.clone())),
+        monitor.capture_native_frame_at_geometry_with_freshness(Some(geometry.clone()), fresh),
     )
     .await
     .map_err(|_| anyhow!("window-filtered capture timed out waiting for the recorder"))??;
