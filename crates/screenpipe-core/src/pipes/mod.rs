@@ -4869,8 +4869,9 @@ impl PipeManager {
         let logs_ref = self.logs.clone();
         let store_ref = self.store.clone();
         let on_complete = self.on_run_complete.clone();
-        let fallback_registry_for_task = self.fallback_registry.clone();
-        let default_admission_for_task = default_admission;
+        // The admission guard moves into the task and settles the outcome by
+        // value; no registry handle is needed inside the task anymore.
+        let mut default_admission_for_task = default_admission;
         let trigger_for_cb = trigger.to_string();
         let on_output = if config.run_in.is_none() {
             self.on_output_line.clone()
@@ -5136,24 +5137,18 @@ impl PipeManager {
                 }
             };
 
-            // Record the circuit-breaker outcome for no-preset runs, keyed by
-            // the concrete resolved destination — exactly once, after
-            // classification. Skipped on cancellation; the admission guard is
-            // held until the end of this task so the probe reservation covers
-            // launch through outcome recording.
-            if let Some((ref preset_identity, ref admission)) = default_admission_for_task {
-                let guard = Some(admission);
+            // Settle the circuit-breaker outcome through the admission guard this run
+            // was admitted with: the guard consumes itself, validates its
+            // ticket exactly (registry incarnation, generation, state/token
+            // pair), applies the outcome, releases its own reservation and
+            // persists once. A stale ticket is rejected without mutating
+            // anything. Skipped on cancellation; an unsettled guard drops at
+            // task end and releases only its own reservation.
+            if let Some((_, admission)) = default_admission_for_task.take() {
                 if log.success {
-                    fallback_registry_for_task
-                        .record_success_with_admission(preset_identity, guard);
+                    admission.settle_success();
                 } else if !was_cancelled {
-                    fallback_registry_for_task
-                        .record_failure_from_output_with_admission(
-                            preset_identity,
-                            &log.stderr,
-                            &log.stdout,
-                            guard,
-                        );
+                    admission.settle_failure_from_output(&log.stderr, &log.stdout);
                 }
             }
 
@@ -5788,24 +5783,19 @@ impl PipeManager {
                         let _ = store.upsert_scheduler_state(name, classified.success).await;
                     }
 
-                    // Hold the default-preset admission guard through launch and
-                    // outcome recording; dropping it settles the probe reservation.
-                    let _default_admission_guard = &default_admission;
-                    // Update circuit breaker state — always record failures
-                    // even with a single preset, so the breaker is pre-tripped
-                    // when the user adds a fallback preset later. Outcomes are
-                    // token-checked so a stale run can't mutate a live probe.
-                    if let Some(ref pid) = active_preset_id {
-                        let guard = default_admission.as_ref().map(|(_, g)| g);
+                    // Settle the outcome through the guard that admitted this run: the guard
+                    // consumes itself and validates its ticket exactly, so a
+                    // stale outcome from an older run can neither close an open
+                    // breaker nor clear a live probe. A path holding no guard
+                    // records nothing. Failures are always recorded, even with
+                    // a single preset, so the breaker is pre-tripped when the
+                    // user adds a fallback preset later.
+                    if let Some((_, admission)) = default_admission.take() {
                         if classified.success {
-                            self.fallback_registry.record_success_with_admission(pid, guard);
+                            admission.settle_success();
                         } else if !cancelled {
-                            self.fallback_registry.record_failure_from_output_with_admission(
-                                pid,
-                                &classified.stderr,
-                                &filtered_stdout,
-                                guard,
-                            );
+                            admission
+                                .settle_failure_from_output(&classified.stderr, &filtered_stdout);
                         }
                     }
 
@@ -7788,8 +7778,10 @@ impl PipeManager {
                     let trigger_event_key = event_triggered.get(name).and_then(|t| t.key.clone());
                     let fallback_event_context = event_triggered.get(name).cloned();
                     let fallback_runner = fallback_runner.clone();
-                    let fallback_registry = fallback_registry.clone();
-                    let scheduler_default_admission_task = scheduler_default_admission.take();
+                    // The admission guard moves into the task and settles the
+                    // outcome by value; no registry handle is needed inside
+                    // the task anymore.
+                    let mut scheduler_default_admission_task = scheduler_default_admission.take();
                     let max_fallback_attempts = if run_agent == CHAT_DESTINATION_EXECUTOR
                         || is_enterprise_managed(config)
                     {
@@ -8214,22 +8206,16 @@ impl PipeManager {
                             }
                         };
 
-                        // Hold the default-preset admission guard through launch and
-                        // outcome recording; dropping it settles the probe reservation.
-                        let _default_admission_guard = &scheduler_default_admission_task;
-                        if let Some(ref preset_id) = active_preset_id {
-                            let guard = scheduler_default_admission_task
-                                .as_ref()
-                                .map(|(_, g)| g);
+                        // Settle the outcome through the guard that admitted this run: the guard
+                        // consumes itself and validates its ticket exactly, so a
+                        // stale outcome from an older run can neither close an open
+                        // breaker nor clear a live probe. A path holding no guard
+                        // records nothing.
+                        if let Some((_, admission)) = scheduler_default_admission_task.take() {
                             if log.success {
-                                fallback_registry.record_success_with_admission(preset_id, guard);
+                                admission.settle_success();
                             } else if !was_cancelled() {
-                                fallback_registry.record_failure_from_output_with_admission(
-                                    preset_id,
-                                    &log.stderr,
-                                    &log.stdout,
-                                    guard,
-                                );
+                                admission.settle_failure_from_output(&log.stderr, &log.stdout);
                             }
                         }
 
@@ -16034,7 +16020,14 @@ Run the scheduled task.
         }
 
         // Confirmed transient throttling trips the breaker under the concrete id.
-        assert!(registry.record_failure("mistral vibe", Some("rate_limited")));
+        {
+            let guard = registry
+                .try_admit("mistral vibe")
+                .expect("admit before trip");
+            assert!(guard
+                .settle_failure(preset_fallback::FailureReason::RateLimit)
+                .settled);
+        }
         match admit_default_preset(&registry, &pipes_dir, None) {
             DefaultPresetAdmission::CoolingDown(identity) => assert_eq!(identity, "mistral vibe"),
             _ => panic!("cooling-down default must not be admitted"),
@@ -16074,7 +16067,12 @@ Run the scheduled task.
 
         // Trip "a", let cooldown expire, then resolve again: the half-open slot
         // is atomically reserved by THIS resolve (guard held via choice).
-        assert!(registry.record_failure("a", Some("rate_limited")));
+        {
+            let guard = registry.try_admit("a").expect("admit before trip");
+            assert!(guard
+                .settle_failure(preset_fallback::FailureReason::RateLimit)
+                .settled);
+        }
         registry.force_cooldown_elapsed_for_test("a");
         let PresetResolution::Admitted(choice) =
             resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0)
@@ -16135,7 +16133,12 @@ body
 
         // Trip "a" and let its cooldown expire; a no-preset run reserves the
         // half-open probe on "a"...
-        assert!(registry.record_failure("a", Some("rate_limited")));
+        {
+            let guard = registry.try_admit("a").expect("admit before trip");
+            assert!(guard
+                .settle_failure(preset_fallback::FailureReason::RateLimit)
+                .settled);
+        }
         registry.force_cooldown_elapsed_for_test("a");
         let _probe = registry.try_admit("a").expect("no-preset probe on a");
         assert!(registry.probe_reserved("a"));
@@ -16166,7 +16169,12 @@ body
         let (config, _) = parse_frontmatter(pipe_md).unwrap();
         let preset_ids = effective_preset_ids(&pipes_dir, &config);
         // "a" cooling down, "ghost" missing.
-        assert!(registry.record_failure("a", Some("rate_limited")));
+        {
+            let guard = registry.try_admit("a").expect("admit before trip");
+            assert!(guard
+                .settle_failure(preset_fallback::FailureReason::RateLimit)
+                .settled);
+        }
         match resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0) {
             PresetResolution::NoUsableSlot { missing, blocked } => {
                 assert_eq!(missing, ["ghost"]);
