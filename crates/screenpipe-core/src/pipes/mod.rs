@@ -2152,16 +2152,12 @@ fn resolve_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
     resolve_preset_with_identity(pipes_dir, preset_id, false).map(|(_, resolved)| resolved)
 }
 
-pub(crate) fn resolve_exact_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
-    resolve_preset_with_identity(pipes_dir, preset_id, true).map(|(_, resolved)| resolved)
-}
-
 /// Like [`resolve_preset`], but also returns the stable breaker identity of the
 /// matched entry. For the implicit `"default"` alias this is the concrete
 /// preset id behind the user's default (never the literal `"default"` — an
 /// id-less entry is keyed by `model::provider` so the circuit breaker tracks
 /// the actual destination actually launched, surviving default-preset changes).
-fn resolve_preset_with_identity(
+pub(crate) fn resolve_preset_with_identity(
     pipes_dir: &Path,
     preset_id: &str,
     exact: bool,
@@ -2395,6 +2391,8 @@ enum DefaultPresetAdmission {
     CoolingDown(String),
     /// No default preset resolvable — caller keeps the legacy config.model path.
     NoDefault,
+    /// The saved Workflows destination is retired/invalid — fail before launch.
+    Invalid(String),
     /// Admitted: breaker identity, resolved preset, and the probe guard that
     /// must be held through launch and outcome recording.
     Admitted(
@@ -2404,51 +2402,85 @@ enum DefaultPresetAdmission {
     ),
 }
 
-/// Breaker identity of the destination a workflow task will ACTUALLY run on.
-/// Workflow tasks keep their configured agent (pi), and Pi applies the saved
-/// Workflows AI choice (workflows-model.json) itself — so for task pipes the
-/// breaker must track that destination, not the chat default. Returns None for
-/// non-task pipes or when no explicit preset choice is saved (the run will use
-/// the default route / error out on its own).
-fn workflow_task_breaker_identity(pipes_dir: &Path, pipe_name: &str) -> Option<String> {
+/// Resolve the saved Workflows AI destination for a task pipe once, in the
+/// pipes layer: the breaker identity AND the preset fields that will be
+/// dispatched. `intelligent` is the gateway auto-route (`auto::screenpipe`),
+/// never the chat default; `preset:<id>` is the concrete exact identity.
+/// Returns None for non-task pipes; a retired/invalid saved choice surfaces as
+/// an error so the run fails before any prompt bytes are sent.
+fn workflow_task_destination(
+    pipes_dir: &Path,
+    pipe_name: &str,
+) -> Option<Result<(String, ResolvedPreset)>> {
     if !crate::workflows::workspace::is_task(pipe_name) {
         return None;
     }
     let base = pipes_dir.parent()?;
-    let text = std::fs::read_to_string(base.join("workflows-model.json"))
-        .unwrap_or_else(|_| r#"{"mode":"intelligent"}"#.to_string());
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mode = value["mode"].as_str()?;
-    mode.strip_prefix("preset:")
-        .and_then(|id| {
-            let id = id.trim();
-            if id.is_empty() {
-                None
-            } else {
-                resolve_preset_with_identity(pipes_dir, id, false).map(|(identity, _)| identity)
-            }
-        })
+    Some(crate::workflows::model_choice::selected_destination_at(base))
 }
 
 /// Resolve the implicit `"default"` preset once and gate the launch on its
 /// circuit breaker, keyed by the concrete resolved destination. An omitted
 /// `preset:` authorizes ONLY this default route — never any other saved preset.
-/// `identity_override` re-keys admission/recording to the actual workflow
-/// destination for task pipes (see [`workflow_task_breaker_identity`]).
+///
+/// Workflow task pipes do not take the chat default: they dispatch on the saved
+/// Workflows destination, so that destination is resolved here once and THAT
+/// identity is admitted with THAT preset's fields (model/provider/url/api_key
+/// flow down to the executor, which re-verifies them before sending bytes).
 fn admit_default_preset(
     registry: &preset_fallback::PresetFallbackRegistry,
     pipes_dir: &Path,
-    identity_override: Option<String>,
+    pipe_name: &str,
 ) -> DefaultPresetAdmission {
-    match resolve_preset_with_identity(pipes_dir, "default", false) {
-        Some((identity, resolved)) => {
-            let identity = identity_override.unwrap_or(identity);
-            match registry.try_admit(&identity) {
-                Some(admission) => DefaultPresetAdmission::Admitted(identity, resolved, admission),
+    if let Some(destination) = workflow_task_destination(pipes_dir, pipe_name) {
+        return match destination {
+            Ok((identity, resolved)) => match registry.try_admit(&identity) {
+                Some(admission) => {
+                    DefaultPresetAdmission::Admitted(identity, resolved, admission)
+                }
                 None => DefaultPresetAdmission::CoolingDown(identity),
-            }
-        }
+            },
+            Err(error) => DefaultPresetAdmission::Invalid(format!("{error:#}")),
+        };
+    }
+    match resolve_preset_with_identity(pipes_dir, "default", false) {
+        Some((identity, resolved)) => match registry.try_admit(&identity) {
+            Some(admission) => DefaultPresetAdmission::Admitted(identity, resolved, admission),
+            None => DefaultPresetAdmission::CoolingDown(identity),
+        },
         None => DefaultPresetAdmission::NoDefault,
+    }
+}
+
+/// Outcome of admitting the single authorized destination of an
+/// enterprise-managed pipe.
+enum ManagedPresetAdmission {
+    /// Admitted: concrete breaker identity, resolved preset, and the guard
+    /// that must be held through launch and outcome recording.
+    Admitted(String, ResolvedPreset, preset_fallback::ProbeAdmission),
+    /// The configured preset no longer exists.
+    Missing(String),
+    /// The destination's breaker denied the launch (cooling down or probe
+    /// reserved by an in-flight run).
+    CoolingDown(String),
+}
+
+/// Enterprise-managed pipes authorize exactly ONE destination: the configured
+/// preset at the requested slot — never a fallback chain, never wildcard
+/// expansion. Gate it through the circuit breaker like every other entry point
+/// so the outcome settles with a ticket; callers keep their existing refusal
+/// messages.
+fn admit_managed_preset(
+    registry: &preset_fallback::PresetFallbackRegistry,
+    pipes_dir: &Path,
+    preset_id: &str,
+) -> ManagedPresetAdmission {
+    match resolve_preset_with_identity(pipes_dir, preset_id, false) {
+        Some((identity, preset)) => match registry.try_admit(&identity) {
+            Some(guard) => ManagedPresetAdmission::Admitted(identity, preset, guard),
+            None => ManagedPresetAdmission::CoolingDown(identity),
+        },
+        None => ManagedPresetAdmission::Missing(preset_id.to_string()),
     }
 }
 
@@ -4565,16 +4597,42 @@ impl PipeManager {
             preset_prompt,
             run_agent,
             run_executor_config,
-        ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
-            (
-                preset.model,
-                preset.provider,
-                preset.url,
-                None,
-                preset.prompt,
-                workflow_mastra::AGENT.to_string(),
-                None,
-            )
+        ) = if mastra_workflow_preset(&config, &self.executors).is_some() {
+            // The Mastra workflow path dispatches on the saved Workflows
+            // destination; admit that identity through the breaker like every
+            // other route (this path previously had no admission at all) and
+            // pass the resolved destination fields down. Reads the same
+            // selection the gate read, so admission and dispatch agree.
+            match crate::workflows::model_choice::selected_destination() {
+                Ok((identity, resolved)) => match self.fallback_registry.try_admit(&identity) {
+                    Some(admission) => {
+                        default_admission = Some((identity, admission));
+                        (
+                            resolved.model,
+                            resolved.provider,
+                            resolved.url,
+                            resolved.api_key,
+                            resolved.prompt,
+                            workflow_mastra::AGENT.to_string(),
+                            resolved.executor_config,
+                        )
+                    }
+                    None => {
+                        remove_pid_file(&self.pipes_dir, name);
+                        self.running.lock().await.remove(name);
+                        return Err(anyhow!(
+                            "pipe '{}': workflow destination '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                            name,
+                            identity
+                        ));
+                    }
+                },
+                Err(error) => {
+                    remove_pid_file(&self.pipes_dir, name);
+                    self.running.lock().await.remove(name);
+                    return Err(anyhow!("pipe '{}': {error:#}", name));
+                }
+            }
         } else if let Some(chat_config) = existing_chat_executor_config(&config) {
             (
                 "existing chat".to_string(),
@@ -4598,70 +4656,97 @@ impl PipeManager {
                 Some(cloud.executor_config),
             )
         } else if let Some(preset_id) = config.preset.first() {
-            match resolve_preset_with_identity(&self.pipes_dir, preset_id, false) {
-                Some((identity, resolved)) => {
-                    // Admit the concrete destination through the breaker so an
-                    // explicit background run can't launch while a no-preset
-                    // run holds its probe reservation.
-                    match self.fallback_registry.try_admit(&identity) {
-                        Some(admission) => {
-                            default_admission = Some((identity, admission));
-                            (
-                                resolved.model,
-                                resolved.provider,
-                                resolved.url,
-                                resolved.api_key,
-                                resolved.prompt,
-                                resolved.executor.unwrap_or_else(|| config.agent.clone()),
-                                resolved.executor_config,
-                            )
-                        }
-                        None => {
-                            remove_pid_file(&self.pipes_dir, name);
-                            self.running.lock().await.remove(name);
-                            return Err(anyhow!(
-                                "pipe '{}': preset '{}' is cooling down after provider rate limiting (circuit breaker open or probe reserved); run not launched",
-                                name,
-                                identity
-                            ));
-                        }
+            if is_enterprise_managed(&config) {
+                // One authorized destination, gated through the breaker via the
+                // shared managed helper (never a fallback chain, never wildcard
+                // expansion); existing refusal messages preserved.
+                match admit_managed_preset(&self.fallback_registry, &self.pipes_dir, preset_id) {
+                    ManagedPresetAdmission::Admitted(identity, resolved, admission) => {
+                        default_admission = Some((identity, admission));
+                        (
+                            resolved.model,
+                            resolved.provider,
+                            resolved.url,
+                            resolved.api_key,
+                            resolved.prompt,
+                            resolved.executor.unwrap_or_else(|| config.agent.clone()),
+                            resolved.executor_config,
+                        )
                     }
-                }
-                None if is_enterprise_managed(&config) => {
-                    remove_pid_file(&self.pipes_dir, name);
-                    let mut running = self.running.lock().await;
-                    running.remove(name);
-                    return Err(anyhow!(
+                    ManagedPresetAdmission::Missing(_) => {
+                        remove_pid_file(&self.pipes_dir, name);
+                        let mut running = self.running.lock().await;
+                        running.remove(name);
+                        return Err(anyhow!(
                             "pipe '{}': configured preset '{}' is unavailable; refusing to fall back to another AI provider",
                             name,
                             preset_id
                         ));
+                    }
+                    ManagedPresetAdmission::CoolingDown(identity) => {
+                        remove_pid_file(&self.pipes_dir, name);
+                        self.running.lock().await.remove(name);
+                        return Err(anyhow!(
+                            "pipe '{}': preset '{}' is cooling down after provider rate limiting (circuit breaker open or probe reserved); run not launched",
+                            name,
+                            identity
+                        ));
+                    }
                 }
-                None => (
-                    config.model.clone(),
-                    config.provider.clone(),
-                    None,
-                    None,
-                    None,
-                    config.agent.clone(),
-                    None,
-                ),
+            } else {
+                match resolve_preset_with_identity(&self.pipes_dir, preset_id, false) {
+                    Some((identity, resolved)) => {
+                        // Admit the concrete destination through the breaker so an
+                        // explicit background run can't launch while a no-preset
+                        // run holds its probe reservation.
+                        match self.fallback_registry.try_admit(&identity) {
+                            Some(admission) => {
+                                default_admission = Some((identity, admission));
+                                (
+                                    resolved.model,
+                                    resolved.provider,
+                                    resolved.url,
+                                    resolved.api_key,
+                                    resolved.prompt,
+                                    resolved.executor.unwrap_or_else(|| config.agent.clone()),
+                                    resolved.executor_config,
+                                )
+                            }
+                            None => {
+                                remove_pid_file(&self.pipes_dir, name);
+                                self.running.lock().await.remove(name);
+                                return Err(anyhow!(
+                                    "pipe '{}': preset '{}' is cooling down after provider rate limiting (circuit breaker open or probe reserved); run not launched",
+                                    name,
+                                    identity
+                                ));
+                            }
+                        }
+                    }
+                    None => (
+                        config.model.clone(),
+                        config.provider.clone(),
+                        None,
+                        None,
+                        None,
+                        config.agent.clone(),
+                        None,
+                    ),
+                }
             }
         } else {
-            // No preset — use user's default preset, gated on its circuit
-            // breaker (keyed by the concrete resolved destination). An omitted
-            // `preset:` authorizes only this default route, never another
-            // saved preset.
-            match admit_default_preset(
-                &self.fallback_registry,
-                &self.pipes_dir,
-                workflow_task_breaker_identity(&self.pipes_dir, name),
-            ) {
+            // No preset — resolve the route once and gate it on its circuit
+            // breaker. Task pipes admit the saved Workflows destination (with
+            // its dispatch fields); ordinary pipes admit the user's default
+            // preset on its concrete identity. An omitted `preset:` authorizes
+            // only this one route, never another saved preset.
+            match admit_default_preset(&self.fallback_registry, &self.pipes_dir, name) {
                 DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
                     default_admission = Some((identity, admission));
                     // Workflow tasks keep their configured agent: PiExecutor
-                    // applies the workflow model choice (workflows-model.json)
-                    // itself, together with the pipeline gates (pending-input
+                    // verifies the dispatched route against the saved Workflows
+                    // choice (workflows-model.json) before sending any bytes,
+                    // together with the pipeline gates (pending-input
                     // short-circuit, admission, save_state), and hands off to
                     // the ACP executor when that choice is an ACP preset. Routing
                     // them straight to the "acp" executor here would skip those.
@@ -4688,6 +4773,11 @@ impl PipeManager {
                         name,
                         identity
                     ));
+                }
+                DefaultPresetAdmission::Invalid(message) => {
+                    remove_pid_file(&self.pipes_dir, name);
+                    self.running.lock().await.remove(name);
+                    return Err(anyhow!("pipe '{}': {}", name, message));
                 }
                 DefaultPresetAdmission::NoDefault => (
                     config.model.clone(),
@@ -4844,7 +4934,6 @@ impl PipeManager {
                 run_provider.as_deref(),
                 Some(&run_model),
                 run_provider_url.as_deref(),
-                run_api_key.as_deref(),
             )
             .await
             {
@@ -5307,18 +5396,43 @@ impl PipeManager {
                 active_preset_idx,
                 run_agent,
                 run_executor_config,
-            ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
-                (
-                    preset.model,
-                    preset.provider,
-                    preset.url,
-                    None,
-                    preset.prompt,
-                    None,
-                    None,
-                    workflow_mastra::AGENT.to_string(),
-                    None,
-                )
+            ) = if mastra_workflow_preset(&config, &self.executors).is_some() {
+                // The Mastra workflow path dispatches on the saved Workflows
+                // destination; admit that identity through the breaker like
+                // every other route (this path previously had no admission at
+                // all) and pass the resolved destination fields down.
+                match crate::workflows::model_choice::selected_destination() {
+                    Ok((identity, resolved)) => match self.fallback_registry.try_admit(&identity) {
+                        Some(admission) => {
+                            default_admission = Some((identity.clone(), admission));
+                            (
+                                resolved.model,
+                                resolved.provider,
+                                resolved.url,
+                                resolved.api_key,
+                                resolved.prompt,
+                                Some(identity),
+                                None,
+                                workflow_mastra::AGENT.to_string(),
+                                resolved.executor_config,
+                            )
+                        }
+                        None => {
+                            remove_pid_file(&self.pipes_dir, name);
+                            self.running.lock().await.remove(name);
+                            return Err(anyhow!(
+                                "pipe '{}': workflow destination '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                                name,
+                                identity
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        remove_pid_file(&self.pipes_dir, name);
+                        self.running.lock().await.remove(name);
+                        return Err(anyhow!("pipe '{}': {error:#}", name));
+                    }
+                }
             } else if let Some(chat_config) = existing_chat_executor_config(&config) {
                 (
                     "existing chat".to_string(),
@@ -5360,28 +5474,28 @@ impl PipeManager {
                     let preset_id = preset_ids
                         .get(retry_depth)
                         .ok_or_else(|| anyhow!("pipe '{}': no presets configured", name))?;
-                    match resolve_preset_with_identity(&self.pipes_dir, preset_id, false) {
-                        Some((identity, preset)) => {
-                            match self.fallback_registry.try_admit(&identity) {
-                                Some(admission) => {
-                                    default_admission = Some((identity.clone(), admission));
-                                    PresetResolution::Admitted(ResolvedPresetChoice {
-                                        id: identity,
-                                        index: retry_depth,
-                                        preset,
-                                        admission: None,
-                                    })
-                                }
-                                None => PresetResolution::NoUsableSlot {
-                                    missing: Vec::new(),
-                                    blocked: vec![identity],
-                                },
-                            }
+                    // One authorized destination, gated through the breaker via
+                    // the shared managed helper (never a fallback chain, never
+                    // wildcard expansion); the guard travels with the choice.
+                    match admit_managed_preset(&self.fallback_registry, &self.pipes_dir, preset_id) {
+                        ManagedPresetAdmission::Admitted(identity, preset, guard) => {
+                            PresetResolution::Admitted(ResolvedPresetChoice {
+                                id: identity,
+                                index: retry_depth,
+                                preset,
+                                admission: Some(guard),
+                            })
                         }
-                        None => PresetResolution::NoUsableSlot {
-                            missing: vec![preset_id.clone()],
+                        ManagedPresetAdmission::Missing(id) => PresetResolution::NoUsableSlot {
+                            missing: vec![id],
                             blocked: Vec::new(),
                         },
+                        ManagedPresetAdmission::CoolingDown(identity) => {
+                            PresetResolution::NoUsableSlot {
+                                missing: Vec::new(),
+                                blocked: vec![identity],
+                            }
+                        }
                     }
                 } else {
                     resolve_configured_preset(
@@ -5462,19 +5576,17 @@ impl PipeManager {
                     }
                 }
             } else {
-                // No preset in pipe config — use the user's default preset,
-                // gated on its circuit breaker keyed by the concrete resolved
-                // destination. An omitted `preset:` authorizes only this default
-                // route, never another saved preset.
-                match admit_default_preset(
-                    &self.fallback_registry,
-                    &self.pipes_dir,
-                    workflow_task_breaker_identity(&self.pipes_dir, name),
-                ) {
+                // No preset in pipe config — resolve the route once and gate it on
+                // its circuit breaker. Task pipes admit the saved Workflows
+                // destination (with its dispatch fields); ordinary pipes admit
+                // the user's default preset on its concrete identity. An omitted
+                // `preset:` authorizes only this one route, never another saved
+                // preset.
+                match admit_default_preset(&self.fallback_registry, &self.pipes_dir, name) {
                     DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
                         default_admission = Some((identity.clone(), admission));
                         info!(
-                            "pipe '{}': no preset configured, using user's default preset '{}' → model={}, provider={:?}",
+                            "pipe '{}': no preset configured, using route '{}' → model={}, provider={:?}",
                             name, identity, resolved.model, resolved.provider
                         );
                         (
@@ -5497,6 +5609,11 @@ impl PipeManager {
                             name,
                             identity
                         ));
+                    }
+                    DefaultPresetAdmission::Invalid(message) => {
+                        remove_pid_file(&self.pipes_dir, name);
+                        self.running.lock().await.remove(name);
+                        return Err(anyhow!("pipe '{}': {}", name, message));
                     }
                     DefaultPresetAdmission::NoDefault => {
                         // No default preset found — fall back to pipe's own config
@@ -5641,7 +5758,6 @@ impl PipeManager {
                     run_provider.as_deref(),
                     Some(&run_model),
                     run_provider_url.as_deref(),
-                    run_api_key.as_deref(),
                 )
                 .await
                 {
@@ -5783,22 +5899,6 @@ impl PipeManager {
                         let _ = store.upsert_scheduler_state(name, classified.success).await;
                     }
 
-                    // Settle the outcome through the guard that admitted this run: the guard
-                    // consumes itself and validates its ticket exactly, so a
-                    // stale outcome from an older run can neither close an open
-                    // breaker nor clear a live probe. A path holding no guard
-                    // records nothing. Failures are always recorded, even with
-                    // a single preset, so the breaker is pre-tripped when the
-                    // user adds a fallback preset later.
-                    if let Some((_, admission)) = default_admission.take() {
-                        if classified.success {
-                            admission.settle_success();
-                        } else if !cancelled {
-                            admission
-                                .settle_failure_from_output(&classified.stderr, &filtered_stdout);
-                        }
-                    }
-
                     PipeRunLog {
                         pipe_name: name.to_string(),
                         started_at,
@@ -5917,6 +6017,23 @@ impl PipeManager {
                     }
                 }
             };
+            // Settle the outcome through the guard that admitted this run, in
+            // EVERY arm (success, executor error, timeout) so the manual path
+            // classifies outcomes exactly like the background and scheduler
+            // paths — executor errors and timeouts are recorded too, not
+            // dropped. The guard consumes itself and validates its ticket
+            // exactly, so a stale outcome from an older run can neither close
+            // an open breaker nor clear a live probe. A path holding no guard
+            // records nothing. Failures are always recorded, even with a single
+            // preset, so the breaker is pre-tripped when the user adds a
+            // fallback preset later.
+            if let Some((_, admission)) = default_admission.take() {
+                if log.success {
+                    admission.settle_success();
+                } else if !was_cancelled() {
+                    admission.settle_failure_from_output(&log.stderr, &log.stdout);
+                }
+            }
             let cancelled_for_retry = was_cancelled();
 
             // Clean up pipe token from server registry
@@ -7245,18 +7362,87 @@ impl PipeManager {
                         executor_config,
                         active_preset_id,
                         active_preset_idx,
-                    ) = if let Some(preset) = mastra_workflow_preset(config, &executors) {
-                        (
-                            preset.model,
-                            preset.provider,
-                            preset.url,
-                            None,
-                            preset.prompt,
-                            workflow_mastra::AGENT.to_string(),
-                            None,
-                            None,
-                            None,
-                        )
+                    ) = if mastra_workflow_preset(config, &executors).is_some() {
+                        // The Mastra workflow path dispatches on the saved
+                        // Workflows destination; admit that identity through the
+                        // breaker like every other route (this path previously had
+                        // no admission at all) and pass the resolved destination
+                        // fields down.
+                        let mastra_route = match crate::workflows::model_choice::selected_destination() {
+                            Ok((identity, resolved)) => match fallback_registry.try_admit(&identity) {
+                                Some(admission) => Ok((identity, resolved, admission)),
+                                None => Err((
+                                    format!(
+                                        "pipe '{}': workflow destination '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                                        name, identity
+                                    ),
+                                    "rate_limited",
+                                )),
+                            },
+                            Err(error) => {
+                                Err((format!("pipe '{}': {error:#}", name), "ai_preset_unavailable"))
+                            }
+                        };
+                        match mastra_route {
+                            Ok((identity, resolved, admission)) => {
+                                scheduler_default_admission = Some((identity.clone(), admission));
+                                (
+                                    resolved.model,
+                                    resolved.provider,
+                                    resolved.url,
+                                    resolved.api_key,
+                                    resolved.prompt,
+                                    workflow_mastra::AGENT.to_string(),
+                                    resolved.executor_config,
+                                    Some(identity),
+                                    None,
+                                )
+                            }
+                            Err((message, error_type)) => {
+                                // Fail fast WITHOUT launching: zero prompt bytes sent.
+                                warn!("scheduler: {}", message);
+                                let failed_at = Utc::now();
+                                {
+                                    let mut logs_guard = logs.lock().await;
+                                    let entry = logs_guard
+                                        .entry(name.clone())
+                                        .or_insert_with(VecDeque::new);
+                                    entry.push_front(PipeRunLog {
+                                        pipe_name: name.clone(),
+                                        started_at: failed_at,
+                                        finished_at: failed_at,
+                                        success: false,
+                                        stdout: String::new(),
+                                        stderr: message,
+                                        acp_diagnostics: None,
+                                    });
+                                    if entry.len() > PIPE_LOG_ACTIVE_KEEP_PER_PIPE {
+                                        entry.pop_back();
+                                    }
+                                }
+                                {
+                                    let mut qr = queued_or_running.lock().await;
+                                    qr.remove(name);
+                                }
+                                if let Some(ref cb) = on_run_complete {
+                                    cb(name, None, trigger, false, 0.0, Some(error_type));
+                                }
+                                // The run never happened, so don't let the claim
+                                // suppress the next delivery of this event.
+                                if let (Some((event, key)), Some(store)) =
+                                    (&event_claim, store.as_ref())
+                                {
+                                    if let Err(e) = store.release_event_run(name, event, key).await
+                                    {
+                                        warn!(
+                                            "scheduler: could not release event claim for '{}': {}",
+                                            name, e
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     } else if let Some(chat_config) = existing_chat_executor_config(config) {
                         (
                             "existing chat".to_string(),
@@ -7293,29 +7479,31 @@ impl PipeManager {
                     } else if !preset_ids.is_empty() {
                         let choice = if is_enterprise_managed(config) {
                             let preset_id = &preset_ids[0];
-                            match resolve_preset_with_identity(&pipes_dir, preset_id, false) {
-                                Some((identity, preset)) => {
-                                    match fallback_registry.try_admit(&identity) {
-                                        Some(admission) => {
-                                            scheduler_default_admission =
-                                                Some((identity.clone(), admission));
-                                            PresetResolution::Admitted(ResolvedPresetChoice {
-                                                id: identity,
-                                                index: 0,
-                                                preset,
-                                                admission: None,
-                                            })
-                                        }
-                                        None => PresetResolution::NoUsableSlot {
-                                            missing: Vec::new(),
-                                            blocked: vec![identity],
-                                        },
+                            // One authorized destination, gated through the
+                            // breaker via the shared managed helper (never a
+                            // fallback chain, never wildcard expansion); the
+                            // guard travels with the choice.
+                            match admit_managed_preset(&fallback_registry, &pipes_dir, preset_id) {
+                                ManagedPresetAdmission::Admitted(identity, preset, guard) => {
+                                    PresetResolution::Admitted(ResolvedPresetChoice {
+                                        id: identity,
+                                        index: 0,
+                                        preset,
+                                        admission: Some(guard),
+                                    })
+                                }
+                                ManagedPresetAdmission::Missing(id) => {
+                                    PresetResolution::NoUsableSlot {
+                                        missing: vec![id],
+                                        blocked: Vec::new(),
                                     }
                                 }
-                                None => PresetResolution::NoUsableSlot {
-                                    missing: vec![preset_id.clone()],
-                                    blocked: Vec::new(),
-                                },
+                                ManagedPresetAdmission::CoolingDown(identity) => {
+                                    PresetResolution::NoUsableSlot {
+                                        missing: Vec::new(),
+                                        blocked: vec![identity],
+                                    }
+                                }
                             }
                         } else {
                             resolve_configured_preset(
@@ -7460,19 +7648,18 @@ impl PipeManager {
                             }
                         }
                     } else {
-                        // No preset in pipe config — use the user's default preset,
-                        // gated on its circuit breaker keyed by the concrete
-                        // resolved destination. An omitted `preset:` authorizes only
-                        // this default route, never another saved preset.
-                        match admit_default_preset(
-                            &fallback_registry,
-                            &pipes_dir,
-                            workflow_task_breaker_identity(&pipes_dir, name),
-                        ) {
+                        // No preset in pipe config — resolve the route once and gate it on
+                        // its circuit breaker. Task pipes admit the saved Workflows
+                        // destination (with its dispatch fields); ordinary pipes admit
+                        // the user's default preset on its concrete identity. An
+                        // omitted `preset:` authorizes only this one route, never
+                        // another saved preset.
+                        let default_route = admit_default_preset(&fallback_registry, &pipes_dir, name);
+                        match default_route {
                             DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
                                 scheduler_default_admission = Some((identity.clone(), admission));
                                 info!(
-                                    "scheduler: pipe '{}' has no preset configured, using user's default preset '{}' → model={}, provider={:?}",
+                                    "scheduler: pipe '{}' has no preset configured, using route '{}' → model={}, provider={:?}",
                                     name, identity, resolved.model, resolved.provider
                                 );
                                 (
@@ -7487,12 +7674,22 @@ impl PipeManager {
                                     None,
                                 )
                             }
-                            DefaultPresetAdmission::CoolingDown(identity) => {
+                            route @ (DefaultPresetAdmission::CoolingDown(_)
+                            | DefaultPresetAdmission::Invalid(_)) => {
                                 // Fail fast WITHOUT launching: zero prompt bytes sent.
-                                let message = format!(
-                                    "pipe '{}': default preset '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
-                                    name, identity
-                                );
+                                let (message, error_type) = match &route {
+                                    DefaultPresetAdmission::CoolingDown(identity) => (
+                                        format!(
+                                            "pipe '{}': default preset '{}' is cooling down after provider rate limiting (circuit breaker open); run not launched",
+                                            name, identity
+                                        ),
+                                        "rate_limited",
+                                    ),
+                                    DefaultPresetAdmission::Invalid(msg) => {
+                                        (format!("pipe '{}': {}", name, msg), "ai_preset_unavailable")
+                                    }
+                                    _ => unreachable!(),
+                                };
                                 warn!("scheduler: {}", message);
                                 let failed_at = Utc::now();
                                 let mut execution_id = None;
@@ -7514,7 +7711,7 @@ impl PipeManager {
                                                 "",
                                                 &message,
                                                 None,
-                                                Some("rate_limited"),
+                                                Some(error_type),
                                                 Some(&message),
                                                 None,
                                             )
@@ -7551,7 +7748,7 @@ impl PipeManager {
                                         trigger,
                                         false,
                                         0.0,
-                                        Some("rate_limited"),
+                                        Some(error_type),
                                     );
                                 }
                                 // The run never happened, so don't let the claim
@@ -7650,7 +7847,6 @@ impl PipeManager {
                             provider.as_deref(),
                             Some(&model),
                             provider_url.as_deref(),
-                            api_key.as_deref(),
                         )
                         .await
                         {
@@ -16011,7 +16207,7 @@ Run the scheduled task.
         assert!(effective_preset_ids(&pipes_dir, &config).is_empty());
 
         // Healthy default admits.
-        match admit_default_preset(&registry, &pipes_dir, None) {
+        match admit_default_preset(&registry, &pipes_dir, "test-pipe") {
             DefaultPresetAdmission::Admitted(identity, resolved, _guard) => {
                 assert_eq!(identity, "mistral vibe");
                 assert_eq!(resolved.model, "mistral-5-0-flash");
@@ -16028,7 +16224,7 @@ Run the scheduled task.
                 .settle_failure(preset_fallback::FailureReason::RateLimit)
                 .settled);
         }
-        match admit_default_preset(&registry, &pipes_dir, None) {
+        match admit_default_preset(&registry, &pipes_dir, "test-pipe") {
             DefaultPresetAdmission::CoolingDown(identity) => assert_eq!(identity, "mistral vibe"),
             _ => panic!("cooling-down default must not be admitted"),
         }
@@ -16181,6 +16377,183 @@ body
                 assert_eq!(blocked, ["a"]);
             }
             _ => panic!("expected NoUsableSlot"),
+        }
+    }
+
+    /// Task pipes admit the saved Workflows destination, not the chat default:
+    /// `intelligent` keys the gateway auto-route identity (`auto::screenpipe`).
+    #[test]
+    fn task_pipe_admits_workflow_destination_not_chat_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "chat", "provider": "screenpipe-cloud", "model": "auto", "defaultPreset": true },
+                { "id": "other", "provider": "custom", "model": "m-other" }
+            ]),
+        );
+        // Missing workflows-model.json defaults to `intelligent`.
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        match admit_default_preset(&registry, &pipes_dir, "workflow-discover") {
+            DefaultPresetAdmission::Admitted(identity, resolved, _guard) => {
+                assert_eq!(identity, "auto::screenpipe");
+                assert_eq!(resolved.model, "auto");
+                assert_eq!(resolved.provider.as_deref(), Some("screenpipe"));
+            }
+            _ => panic!("intelligent destination must admit on the auto-route identity"),
+        }
+        // A non-task pipe still takes the chat default.
+        match admit_default_preset(&registry, &pipes_dir, "some-pipe") {
+            DefaultPresetAdmission::Admitted(identity, _, _) => assert_eq!(identity, "chat"),
+            _ => panic!("non-task pipe must admit the chat default"),
+        }
+    }
+
+    /// `preset:<id>` task destinations admit the concrete exact identity and
+    /// pass THAT preset's dispatch fields down.
+    #[test]
+    fn task_pipe_preset_destination_admits_concrete_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "chat", "provider": "screenpipe-cloud", "model": "auto", "defaultPreset": true },
+                { "id": "vibe", "provider": "custom", "model": "m-vibe", "url": "http://localhost:1/v1" }
+            ]),
+        );
+        std::fs::write(
+            temp.path().join("workflows-model.json"),
+            r#"{"mode":"preset:vibe"}"#,
+        )
+        .unwrap();
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        match admit_default_preset(&registry, &pipes_dir, "workflow-deepen") {
+            DefaultPresetAdmission::Admitted(identity, resolved, _guard) => {
+                assert_eq!(identity, "vibe");
+                assert_eq!(resolved.model, "m-vibe");
+                assert_eq!(resolved.url.as_deref(), Some("http://localhost:1/v1"));
+            }
+            _ => panic!("preset destination must admit"),
+        }
+    }
+
+    /// A retired/invalid saved Workflows choice fails before launch.
+    #[test]
+    fn task_pipe_invalid_destination_fails_before_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(temp.path(), serde_json::json!([]));
+        std::fs::write(
+            temp.path().join("workflows-model.json"),
+            r#"{"mode":"private"}"#,
+        )
+        .unwrap();
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        match admit_default_preset(&registry, &pipes_dir, "workflow-review") {
+            DefaultPresetAdmission::Invalid(message) => {
+                assert!(message.contains("no longer available"), "{message}")
+            }
+            _ => panic!("invalid saved choice must fail before launch"),
+        }
+    }
+
+    /// A→B edit between admission and dispatch: the next admission keys the
+    /// NEW identity, and the dispatcher's verify-before-bytes check rejects
+    /// the stale route before any prompt bytes are sent.
+    #[test]
+    fn workflow_destination_edit_between_admission_and_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "a", "provider": "custom", "model": "m-a" },
+                { "id": "b", "provider": "custom", "model": "m-b" }
+            ]),
+        );
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        std::fs::write(temp.path().join("workflows-model.json"), r#"{"mode":"preset:a"}"#).unwrap();
+        let DefaultPresetAdmission::Admitted(id_a, resolved_a, _guard_a) =
+            admit_default_preset(&registry, &pipes_dir, "workflow-maintain")
+        else {
+            panic!("A must admit");
+        };
+        assert_eq!(id_a, "a");
+
+        // The user switches the saved selection to B before dispatch.
+        std::fs::write(temp.path().join("workflows-model.json"), r#"{"mode":"preset:b"}"#).unwrap();
+        let DefaultPresetAdmission::Admitted(id_b, resolved_b, _guard_b) =
+            admit_default_preset(&registry, &pipes_dir, "workflow-maintain")
+        else {
+            panic!("B must admit");
+        };
+        assert_eq!(id_b, "b");
+        assert_ne!(resolved_a.model, resolved_b.model);
+
+        // The re-read selection is B: the stale A route is rejected before
+        // bytes, the admitted B route passes (PiExecutor::run/run_streaming
+        // call these exact checks before spawning).
+        let preset_b = crate::workflows::model_choice::selected_destination_at(temp.path())
+            .expect("B resolves")
+            .1;
+        assert!(
+            crate::agents::pi::verify_workflow_route(
+                &resolved_a.model,
+                resolved_a.provider.as_deref(),
+                resolved_a.url.as_deref(),
+                &preset_b,
+            )
+            .is_err(),
+            "stale route must be rejected before bytes"
+        );
+        assert!(
+            crate::agents::pi::verify_workflow_route(
+                &resolved_b.model,
+                resolved_b.provider.as_deref(),
+                resolved_b.url.as_deref(),
+                &preset_b,
+            )
+            .is_ok(),
+            "admitted route must pass verification"
+        );
+    }
+
+    /// The shared managed helper gates the single authorized destination,
+    /// yields a guard, and keeps refusal kinds distinguishable.
+    #[test]
+    fn managed_helper_admits_and_distinguishes_refusals() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([{ "id": "corp", "provider": "custom", "model": "m-corp" }]),
+        );
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+
+        match admit_managed_preset(&registry, &pipes_dir, "corp") {
+            ManagedPresetAdmission::Admitted(identity, preset, guard) => {
+                assert_eq!(identity, "corp");
+                assert_eq!(preset.model, "m-corp");
+                assert!(guard.token().is_none(), "closed admission is tokenless");
+                assert!(guard.settle_success().settled);
+            }
+            _ => panic!("managed preset must admit"),
+        }
+        match admit_managed_preset(&registry, &pipes_dir, "ghost") {
+            ManagedPresetAdmission::Missing(id) => assert_eq!(id, "ghost"),
+            _ => panic!("missing preset must report Missing"),
+        }
+        {
+            let guard = registry.try_admit("corp").expect("admit before trip");
+            assert!(guard
+                .settle_failure(preset_fallback::FailureReason::RateLimit)
+                .settled);
+        }
+        match admit_managed_preset(&registry, &pipes_dir, "corp") {
+            ManagedPresetAdmission::CoolingDown(identity) => assert_eq!(identity, "corp"),
+            _ => panic!("tripped preset must report CoolingDown"),
         }
     }
 }

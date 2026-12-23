@@ -1504,7 +1504,6 @@ impl PiExecutor {
         provider: Option<&str>,
         model: Option<&str>,
         provider_url: Option<&str>,
-        provider_api_key: Option<&str>,
     ) -> Result<()> {
         if matches!(
             provider,
@@ -1622,16 +1621,6 @@ impl PiExecutor {
                     other => (other, provider_url.unwrap_or(""), "$CUSTOM_API_KEY"),
                 };
 
-                // A concrete key carried by the resolved preset is authoritative
-                // for this provider URL — write it instead of the "$CUSTOM_API_KEY"
-                // env reference (which is unset in the app process, so pi would
-                // send an invalid key and every call fails AUTH_002/401) or a
-                // stale literal key left in models.json.
-                let api_key = match provider_api_key {
-                    Some(k) if !k.is_empty() && !k.starts_with('$') => k,
-                    _ => api_key,
-                };
-
                 // Pi's models.json schema requires baseUrl to have minLength: 1.
                 // Writing an empty baseUrl poisons the entire file and breaks ALL
                 // providers (including screenpipe cloud). Skip the entry instead.
@@ -1689,15 +1678,8 @@ impl PiExecutor {
                             // api (wire format): always set — it's a function of model
                             // family, not a user preference.
                             obj.insert("api".to_string(), json!(wire_api));
-                            // apiKey: a concrete preset key wins; otherwise respect
-                            // the user's existing value (e.g. a BYOK key for their
-                            // own models.json entry), else the env-var reference.
-                            let preset_key = provider_api_key.filter(|k| {
-                                !k.is_empty() && !k.starts_with('$')
-                            });
-                            if let Some(k) = preset_key {
-                                obj.insert("apiKey".to_string(), json!(k));
-                            } else if !obj.contains_key("apiKey")
+                            // apiKey: respect user's existing if any.
+                            if !obj.contains_key("apiKey")
                                 || obj
                                     .get("apiKey")
                                     .and_then(|v| v.as_str())
@@ -2621,6 +2603,58 @@ fn acp_handoff_config(preset: &crate::pipes::ResolvedPreset) -> Option<&serde_js
     }
 }
 
+/// Verify before bytes: the route about to be launched must be the route the
+/// caller was admitted on. For workflow tasks Pi re-reads the saved Workflows
+/// selection at dispatch; if it no longer matches the caller-supplied route,
+/// abort with a clear error BEFORE any prompt bytes are sent — never silently
+/// override with the new selection, and never fall back to the chat default or
+/// the `preset:` chain after the mismatch.
+pub(crate) fn verify_workflow_route(
+    caller_model: &str,
+    caller_provider: Option<&str>,
+    caller_url: Option<&str>,
+    preset: &crate::pipes::ResolvedPreset,
+) -> Result<()> {
+    let caller_provider = caller_provider.unwrap_or("screenpipe");
+    let preset_provider = preset.provider.as_deref().unwrap_or("screenpipe");
+    if caller_model != preset.model
+        || caller_provider != preset_provider
+        || caller_url != preset.url.as_deref()
+    {
+        anyhow::bail!(
+            "workflow destination changed after admission: the run was admitted for model '{}' (provider '{}{}'), but the saved Workflows selection now resolves to model '{}' (provider '{}{}'); no prompt bytes were sent. Re-run the pipe to admit the new destination.",
+            caller_model,
+            caller_provider,
+            caller_url.map(|u| format!(", url {u}")).unwrap_or_default(),
+            preset.model,
+            preset_provider,
+            preset.url.as_deref().map(|u| format!(", url {u}")).unwrap_or_default(),
+        );
+    }
+    Ok(())
+}
+
+/// ACP variant of [`verify_workflow_route`]: the agent config handed off to the
+/// ACP runtime must be the config the caller was admitted with.
+pub(crate) fn verify_workflow_acp_config(
+    caller_config: Option<&serde_json::Value>,
+    preset: &crate::pipes::ResolvedPreset,
+) -> Result<()> {
+    let Some(handoff) = acp_handoff_config(preset) else {
+        return Ok(());
+    };
+    if caller_config != Some(handoff) {
+        anyhow::bail!(
+            "workflow destination changed after admission: the run was admitted for ACP agent config {}, but the saved Workflows selection now hands off {}; no prompt bytes were sent. Re-run the pipe to admit the new destination.",
+            caller_config
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            handoff
+        );
+    }
+    Ok(())
+}
+
 /// Delegate a workflow-task run to the desktop ACP runtime, preserving the caller's
 /// streaming channel and session wiring. Only reached after the workflow
 /// pipeline pre-steps (pending-input short-circuit, admission, save_state) ran.
@@ -2767,6 +2801,11 @@ impl AgentExecutor for PiExecutor {
         } else {
             None
         };
+        // Capture the caller-supplied route before the workflow overrides shadow
+        // it: dispatch must verify it matches the re-read selection.
+        let caller_model = model;
+        let caller_provider = provider;
+        let caller_url = provider_url;
         let model = workflow_provider
             .as_ref()
             .map_or(model, |p| p.model.as_str());
@@ -2787,6 +2826,12 @@ impl AgentExecutor for PiExecutor {
                     success: true,
                     pid: None,
                 });
+            }
+            // Verify before bytes: the route about to launch must be the route
+            // the caller was admitted on. A saved-selection change between
+            // admission and dispatch aborts here — never a silent override.
+            if let Some(ref preset) = workflow_provider {
+                verify_workflow_route(caller_model, caller_provider, caller_url, preset)?;
             }
             crate::workflows::pipeline::check_admission_for_provider(
                 &self.api_url,
@@ -2839,7 +2884,6 @@ impl AgentExecutor for PiExecutor {
             provider,
             Some(&resolved_model),
             provider_url,
-            provider_api_key,
         )
         .await?;
         // Use filtered skills if permissions are configured, unfiltered otherwise
@@ -2903,7 +2947,6 @@ impl AgentExecutor for PiExecutor {
                 provider,
                 Some(&resolved_model),
                 provider_url,
-                provider_api_key,
             )
             .await?;
             output = self
@@ -2952,7 +2995,7 @@ impl AgentExecutor for PiExecutor {
         pipe_system_prompt: Option<&str>,
         mcp_server_allowlist: Option<&[String]>,
         session_owner: Option<&str>,
-        _executor_config: Option<&serde_json::Value>,
+        executor_config: Option<&serde_json::Value>,
     ) -> Result<AgentOutput> {
         let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
         let workflow_provider = if workflow_task {
@@ -2960,6 +3003,11 @@ impl AgentExecutor for PiExecutor {
         } else {
             None
         };
+        // Capture the caller-supplied route before the workflow overrides shadow
+        // it: dispatch must verify it matches the re-read selection.
+        let caller_model = model;
+        let caller_provider = provider;
+        let caller_url = provider_url;
         let workflow_system_prompt = workflow_provider.as_ref().and_then(|preset| {
             preset.prompt.as_deref().map(|preset_prompt| {
                 [pipe_system_prompt.unwrap_or(""), preset_prompt]
@@ -2990,6 +3038,14 @@ impl AgentExecutor for PiExecutor {
                     success: true,
                     pid: None,
                 });
+            }
+            // Verify before bytes: the route (and for ACP the agent config
+            // handed off) must match what the caller was admitted on. A
+            // saved-selection change between admission and dispatch aborts
+            // here — never a silent override.
+            if let Some(ref preset) = workflow_provider {
+                verify_workflow_route(caller_model, caller_provider, caller_url, preset)?;
+                verify_workflow_acp_config(executor_config, preset)?;
             }
             crate::workflows::pipeline::check_admission_for_provider(
                 &self.api_url,
@@ -3044,7 +3100,6 @@ impl AgentExecutor for PiExecutor {
             provider,
             Some(&resolved_model),
             provider_url,
-            provider_api_key,
         )
         .await?;
         // Use filtered skills if permissions are configured, unfiltered otherwise
@@ -3108,7 +3163,6 @@ impl AgentExecutor for PiExecutor {
                 provider,
                 Some(&resolved_model),
                 provider_url,
-                provider_api_key,
             )
             .await?;
             output = self
@@ -7272,7 +7326,6 @@ mod tests {
                 Some("screenpipe"),
                 Some(model),
                 None,
-                None,
             )
             .await
             .expect_err("retired model must fail before setup");
@@ -7786,7 +7839,6 @@ mod tests {
             Some("ollama"),
             Some("qwen3:8b"),
             Some("http://localhost:11434/v1"),
-            None,
         )
         .await
         .expect("ensure_pi_config should succeed");
@@ -8059,5 +8111,66 @@ mod tests {
             Some(None),
             "bun subprocesses on Linux must clear inherited LD_LIBRARY_PATH"
         );
+    }
+
+    fn test_preset(
+        model: &str,
+        provider: Option<&str>,
+        url: Option<&str>,
+        executor: Option<&str>,
+        executor_config: Option<serde_json::Value>,
+    ) -> crate::pipes::ResolvedPreset {
+        crate::pipes::ResolvedPreset {
+            model: model.to_string(),
+            provider: provider.map(str::to_string),
+            url: url.map(str::to_string),
+            api_key: None,
+            prompt: None,
+            executor: executor.map(str::to_string),
+            executor_config,
+        }
+    }
+
+    #[test]
+    fn verify_workflow_route_accepts_the_admitted_route() {
+        let preset = test_preset("m-a", Some("custom"), Some("http://a/v1"), None, None);
+        assert!(verify_workflow_route("m-a", Some("custom"), Some("http://a/v1"), &preset).is_ok());
+        // A None caller provider normalizes to the screenpipe default.
+        let cloud = test_preset("auto", Some("screenpipe"), None, None, None);
+        assert!(verify_workflow_route("auto", None, None, &cloud).is_ok());
+    }
+
+    #[test]
+    fn verify_workflow_route_rejects_changed_destination_before_bytes() {
+        let preset = test_preset("m-b", Some("custom"), Some("http://b/v1"), None, None);
+        // Model changed (A→B edit between admission and dispatch).
+        let err = verify_workflow_route("m-a", Some("custom"), Some("http://b/v1"), &preset)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no prompt bytes were sent"),
+            "{err}"
+        );
+        // Provider-only change.
+        assert!(verify_workflow_route("m-b", Some("anthropic"), Some("http://b/v1"), &preset).is_err());
+        // URL-only change.
+        assert!(verify_workflow_route("m-b", Some("custom"), None, &preset).is_err());
+        assert!(verify_workflow_route("m-b", Some("custom"), Some("http://other/v1"), &preset).is_err());
+    }
+
+    #[test]
+    fn verify_workflow_acp_config_checks_the_handoff() {
+        let config = serde_json::json!({"id": "vibe-acp", "config": {}});
+        let acp = test_preset("vibe-acp", Some("acp"), None, Some("acp"), Some(config.clone()));
+        assert!(verify_workflow_acp_config(Some(&config), &acp).is_ok());
+        // Different agent config handed off than admitted.
+        let other = serde_json::json!({"id": "other-agent", "config": {}});
+        let err = verify_workflow_acp_config(Some(&other), &acp).unwrap_err();
+        assert!(err.to_string().contains("no prompt bytes were sent"), "{err}");
+        // Caller admitted no ACP config but dispatch hands one off.
+        assert!(verify_workflow_acp_config(None, &acp).is_err());
+        // Non-ACP preset: nothing is handed off, nothing to compare.
+        let plain = test_preset("m-a", Some("custom"), None, None, None);
+        assert!(verify_workflow_acp_config(Some(&config), &plain).is_ok());
+        assert!(verify_workflow_acp_config(None, &plain).is_ok());
     }
 }
