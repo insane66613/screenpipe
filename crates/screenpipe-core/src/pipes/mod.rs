@@ -2470,48 +2470,64 @@ fn prepare_preset_for_run(config: &PipeConfig, preset: &mut ResolvedPreset) {
 /// after the app renamed the built-in pipes preset). A stale slot must not
 /// silently fall through to the pipe's legacy model/provider, and it must not
 /// block later, valid fallbacks in the same ordered chain.
+/// Outcome of resolving the configured preset chain for a run.
+enum PresetResolution {
+    /// A slot resolved and was admitted through the circuit breaker.
+    Admitted(ResolvedPresetChoice),
+    /// No slot usable: `missing` slots no longer exist in settings, `blocked`
+    /// slots resolved but were rejected by the breaker (open cooldown or a
+    /// probe reserved by an in-flight run). All-in-cooldown is intentionally
+    /// NOT best-effort anymore: a run must not launch into a known throttle.
+    NoUsableSlot {
+        missing: Vec<String>,
+        blocked: Vec<String>,
+    },
+}
+
 fn resolve_configured_preset(
     pipes_dir: &Path,
     registry: &preset_fallback::PresetFallbackRegistry,
     preset_ids: &[String],
     floor: usize,
-) -> Option<ResolvedPresetChoice> {
+) -> PresetResolution {
     let max_attempts = preset_ids.len().min(preset_fallback::MAX_FALLBACK_DEPTH);
-    let mut search_floor = floor;
+    let mut missing = Vec::new();
+    let mut blocked = Vec::new();
 
-    while search_floor < max_attempts {
-        let (preset_id, index) = registry.pick_preset_with_floor(preset_ids, search_floor)?;
-        // Resolve the concrete destination identity FIRST (an alias like
-        // "default" must not become a breaker key), then admit on that
-        // identity: a half-open probe reserved by an in-flight run on the same
-        // destination blocks this pick (advance the floor); an unreserved
-        // half-open slot is reserved here and the guard travels with the choice.
+    for index in floor.min(max_attempts.saturating_sub(1))..max_attempts {
+        let preset_id = &preset_ids[index];
+        // Resolve the concrete destination identity BEFORE any breaker lookup:
+        // an alias like "default" must never become a breaker key, and stale
+        // breaker state under the alias must not skip a healthy destination.
         let Some((identity, preset)) = resolve_preset_with_identity(pipes_dir, preset_id, false)
         else {
             warn!(
                 "configured preset '{}' no longer exists; trying the next fallback slot",
                 preset_id
             );
-            search_floor = index + 1;
+            missing.push(preset_id.clone());
             continue;
         };
-        let admission = match registry.try_admit(&identity) {
-            Some(admission) => Some(admission),
-            None => {
-                // Cooling down or probe reserved by another in-flight run.
-                search_floor = index + 1;
-                continue;
+        // Admit on the concrete identity: a half-open probe reserved by an
+        // in-flight run on the same destination blocks this pick; an
+        // unreserved half-open slot is reserved here and the guard travels
+        // with the choice through execution.
+        match registry.try_admit(&identity) {
+            Some(admission) => {
+                return PresetResolution::Admitted(ResolvedPresetChoice {
+                    id: identity,
+                    index,
+                    preset,
+                    admission: Some(admission),
+                });
             }
-        };
-        return Some(ResolvedPresetChoice {
-            id: identity,
-            index,
-            preset,
-            admission,
-        });
+            None => {
+                blocked.push(identity);
+            }
+        }
     }
 
-    None
+    PresetResolution::NoUsableSlot { missing, blocked }
 }
 
 // ---------------------------------------------------------------------------
@@ -5310,12 +5326,19 @@ impl PipeManager {
                     let preset_id = preset_ids
                         .get(retry_depth)
                         .ok_or_else(|| anyhow!("pipe '{}': no presets configured", name))?;
-                    resolve_preset(&self.pipes_dir, preset_id).map(|preset| ResolvedPresetChoice {
-                        id: preset_id.clone(),
-                        index: retry_depth,
-                        preset,
-                        admission: None,
-                    })
+                    resolve_preset(&self.pipes_dir, preset_id)
+                        .map(|preset| {
+                            PresetResolution::Admitted(ResolvedPresetChoice {
+                                id: preset_id.clone(),
+                                index: retry_depth,
+                                preset,
+                                admission: None,
+                            })
+                        })
+                        .unwrap_or(PresetResolution::NoUsableSlot {
+                            missing: vec![preset_id.clone()],
+                            blocked: Vec::new(),
+                        })
                 } else {
                     resolve_configured_preset(
                         &self.pipes_dir,
@@ -5326,7 +5349,7 @@ impl PipeManager {
                 };
 
                 match choice {
-                    Some(choice) => {
+                    PresetResolution::Admitted(choice) => {
                         let ResolvedPresetChoice {
                             id: preset_id,
                             index: idx,
@@ -5361,18 +5384,32 @@ impl PipeManager {
                             resolved.executor_config,
                         )
                     }
-                    None => {
+                    PresetResolution::NoUsableSlot { missing, blocked } => {
                         let available = list_available_preset_ids(&self.pipes_dir);
                         let available_hint = if available.is_empty() {
                             String::from("no presets are configured")
                         } else {
                             format!("available presets: {}", available.join(", "))
                         };
+                        let mut causes = Vec::new();
+                        if !missing.is_empty() {
+                            causes.push(format!(
+                                "missing in settings: {}",
+                                missing.join(", ")
+                            ));
+                        }
+                        if !blocked.is_empty() {
+                            causes.push(format!(
+                                "circuit breaker cooling down / probe reserved by an in-flight run: {}",
+                                blocked.join(", ")
+                            ));
+                        }
                         let error = anyhow!(
-                            "pipe '{}': no usable preset from fallback slot {} onward — presets missing in settings ({}) or all cooling down / probe-reserved by in-flight runs (circuit breaker). \
-                             Set one of those in the pipe's `preset:` field or create the missing preset.",
+                            "pipe '{}': no usable preset from fallback slot {} onward ({}; {}). \
+                             Create the missing presets or wait for the cooldown.",
                             name,
                             retry_depth + 1,
+                            causes.join("; "),
                             available_hint
                         );
                         remove_pid_file(&self.pipes_dir, name);
@@ -7212,14 +7249,19 @@ impl PipeManager {
                     } else if !preset_ids.is_empty() {
                         let choice = if is_enterprise_managed(config) {
                             let preset_id = &preset_ids[0];
-                            resolve_preset(&pipes_dir, preset_id).map(|preset| {
-                                ResolvedPresetChoice {
-                                    id: preset_id.clone(),
-                                    index: 0,
-                                    preset,
-                                    admission: None,
-                                }
-                            })
+                            resolve_preset(&pipes_dir, preset_id)
+                                .map(|preset| {
+                                    PresetResolution::Admitted(ResolvedPresetChoice {
+                                        id: preset_id.clone(),
+                                        index: 0,
+                                        preset,
+                                        admission: None,
+                                    })
+                                })
+                                .unwrap_or(PresetResolution::NoUsableSlot {
+                                    missing: vec![preset_id.clone()],
+                                    blocked: Vec::new(),
+                                })
                         } else {
                             resolve_configured_preset(
                                 &pipes_dir,
@@ -7229,7 +7271,7 @@ impl PipeManager {
                             )
                         };
                         match choice {
-                            Some(choice) => {
+                            PresetResolution::Admitted(choice) => {
                                 let ResolvedPresetChoice {
                                     id: preset_id,
                                     index: preset_idx,
@@ -7254,7 +7296,7 @@ impl PipeManager {
                                     Some(preset_idx),
                                 )
                             }
-                            None => {
+                            PresetResolution::NoUsableSlot { missing, blocked } => {
                                 let message = if is_enterprise_managed(config) {
                                     format!(
                                         "configured preset '{}' is unavailable; refusing to fall back to another AI provider",
@@ -7267,8 +7309,22 @@ impl PipeManager {
                                     } else {
                                         format!("available presets: {}", available.join(", "))
                                     };
+                                    let mut causes = Vec::new();
+                                    if !missing.is_empty() {
+                                        causes.push(format!(
+                                            "missing in settings: {}",
+                                            missing.join(", ")
+                                        ));
+                                    }
+                                    if !blocked.is_empty() {
+                                        causes.push(format!(
+                                            "circuit breaker cooling down / probe reserved: {}",
+                                            blocked.join(", ")
+                                        ));
+                                    }
                                     format!(
-                                        "none of the configured fallback presets exist in settings ({available_hint})"
+                                        "no usable fallback preset ({}; {available_hint})",
+                                        causes.join("; ")
                                     )
                                 };
                                 warn!("scheduler: pipe '{}': {}", name, message);
@@ -15936,7 +15992,11 @@ Run the scheduled task.
         assert_eq!(preset_ids, ["a", "b"]);
 
         // No reservation: picks "a" (closed breaker admits without a probe).
-        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        let PresetResolution::Admitted(choice) =
+            resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0)
+        else {
+            panic!("expected admission");
+        };
         assert_eq!(choice.id, "a");
         assert!(choice.admission.is_some());
         assert!(!registry.probe_reserved("a"), "closed breaker reserves no probe");
@@ -15946,11 +16006,19 @@ Run the scheduled task.
         // is atomically reserved by THIS resolve (guard held via choice).
         assert!(registry.record_failure("a", Some("rate_limited")));
         registry.force_cooldown_elapsed_for_test("a");
-        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        let PresetResolution::Admitted(choice) =
+            resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0)
+        else {
+            panic!("expected admission");
+        };
         assert_eq!(choice.id, "a");
         assert!(registry.probe_reserved("a"), "resolve must reserve the probe");
         // A concurrent resolve (either order) must now advance to "b".
-        let choice2 = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        let PresetResolution::Admitted(choice2) =
+            resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0)
+        else {
+            panic!("expected admission of fallback slot");
+        };
         assert_eq!(choice2.id, "b", "reserved preset must be skipped");
         drop(choice);
         drop(choice2);
@@ -15987,7 +16055,11 @@ body
         assert_eq!(preset_ids, ["default", "b"]);
 
         // Explicit chain resolves "default" -> "a" and admits on "a".
-        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        let PresetResolution::Admitted(choice) =
+            resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0)
+        else {
+            panic!("expected admission");
+        };
         assert_eq!(choice.id, "a", "alias must resolve to the concrete id");
         drop(choice);
 
@@ -15998,7 +16070,39 @@ body
         let _probe = registry.try_admit("a").expect("no-preset probe on a");
         assert!(registry.probe_reserved("a"));
         // ...so the explicit [default, b] chain skips "a" and admits "b".
-        let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        let PresetResolution::Admitted(choice) =
+            resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0)
+        else {
+            panic!("expected admission of fallback slot");
+        };
         assert_eq!(choice.id, "b", "must skip the alias whose destination is reserved");
+    }
+
+    /// All slots blocked by the breaker -> NoUsableSlot with accurate reasons
+    /// (distinguished from missing presets).
+    #[test]
+    fn no_usable_slot_reports_blocked_vs_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        write_test_store(
+            temp.path(),
+            serde_json::json!([
+                { "id": "a", "provider": "custom", "model": "m-a" },
+                { "id": "b", "provider": "custom", "model": "m-b" }
+            ]),
+        );
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        let pipe_md = "---\nschedule: manual\nenabled: true\nagent: mock\npreset:\n  - ghost\n  - a\n---\nbody\n";
+        let (config, _) = parse_frontmatter(pipe_md).unwrap();
+        let preset_ids = effective_preset_ids(&pipes_dir, &config);
+        // "a" cooling down, "ghost" missing.
+        assert!(registry.record_failure("a", Some("rate_limited")));
+        match resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0) {
+            PresetResolution::NoUsableSlot { missing, blocked } => {
+                assert_eq!(missing, ["ghost"]);
+                assert_eq!(blocked, ["a"]);
+            }
+            _ => panic!("expected NoUsableSlot"),
+        }
     }
 }
