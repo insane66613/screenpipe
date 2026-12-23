@@ -4340,6 +4340,26 @@ impl PipeManager {
         run_context: Option<&str>,
         event_context: Option<BackgroundEventContext>,
     ) -> Result<Option<i64>> {
+        // Workflow pipeline tasks are a strict sequence; serialize them on the
+        // shared workflow gate (also used by the scheduler) so a manual/
+        // background run can't overlap a scheduled or queued workflow run.
+        // try_acquire: this path is called with the PipeManager lock held, so
+        // blocking here would hang every /pipes route behind the lock. Acquired
+        // BEFORE any claim (running-map entry, pid file, execution row) is
+        // published, so a busy gate returns a clean error and leaves no phantom
+        // 'running' row or stranded map entry behind.
+        let workflow_permit = if is_workflow_pipe(name) {
+            match self.workflow_run_semaphore.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "a workflow task is already running; wait for it to finish and retry"
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let lifecycle = self.lifecycle.lock().await;
         validate_pipe_identifier(name)?;
         let (config, body, _raw) = {
@@ -4541,30 +4561,6 @@ impl PipeManager {
                 },
             );
         }
-
-        // Workflow pipeline tasks are a strict sequence; serialize them on the
-        // shared workflow gate (also used by the scheduler) so a manual/
-        // background run can't overlap a scheduled or queued workflow run.
-        // try_acquire: this path is called with the PipeManager lock held, so
-        // blocking here would hang every /pipes route behind the lock. Acquired
-        // BEFORE the execution row is created, so a busy gate leaves no
-        // phantom 'running' row behind.
-        let workflow_permit = if is_workflow_pipe(name) {
-            match self.workflow_run_semaphore.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    // Leave no trace: drop the running-map entry and the
-                    // claimed pid file so the pipe can be started again.
-                    remove_pid_file(&self.pipes_dir, name);
-                    self.running.lock().await.remove(name);
-                    return Err(anyhow!(
-                        "a workflow task is already running; wait for it to finish and retry"
-                    ));
-                }
-            }
-        } else {
-            None
-        };
 
         // Create DB execution row
         let exec_id = if let Some(ref store) = self.store {
