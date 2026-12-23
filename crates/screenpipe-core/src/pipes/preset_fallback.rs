@@ -80,8 +80,12 @@ pub struct PresetBreaker {
     /// any. Only one probe is admitted at a time (see
     /// [`PresetFallbackRegistry::try_admit`]); the token lets a guard settle
     /// only the reservation it owns. Process-local: cleared on load.
-    #[serde(default)]
+    #[serde(skip)]
     pub probe_token: Option<u64>,
+    /// Breaker generation, bumped on every trip. Admissions stamp the current
+    /// generation; outcomes from an older generation are stale and rejected.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl Default for PresetBreaker {
@@ -93,6 +97,7 @@ impl Default for PresetBreaker {
             failure_count: 0,
             success_streak: 0,
             probe_token: None,
+            generation: 0,
         }
     }
 }
@@ -114,6 +119,7 @@ impl PresetBreaker {
     /// Uses exponential backoff: base * 2^(failure_count - 1), capped at 1 hour.
     pub fn trip(&mut self, reason: FailureReason) {
         self.state = BreakerState::Open;
+        self.generation = self.generation.wrapping_add(1);
         self.reason = Some(reason);
         self.failure_count += 1;
         self.success_streak = 0;
@@ -341,6 +347,7 @@ impl PresetFallbackRegistry {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let breaker = state.presets.entry(preset_id.to_string()).or_default();
         let changed = breaker.check_recovery();
+        let generation = breaker.generation;
         let blocked = breaker.should_skip()
             || (breaker.state == BreakerState::HalfOpen && breaker.probe_token.is_some());
         if blocked {
@@ -368,6 +375,7 @@ impl PresetFallbackRegistry {
             state: self.state.clone(),
             preset_id: preset_id.to_string(),
             token,
+            generation,
             persist_path: self.persist_path.clone(),
         })
     }
@@ -394,26 +402,43 @@ impl PresetFallbackRegistry {
             .unwrap_or(false)
     }
 
-    /// True when an outcome carrying `token` may mutate this preset's breaker:
-    /// either no probe is reserved, or the reservation belongs to that token.
-    fn outcome_owned(state: &PersistedState, preset_id: &str, token: Option<u64>) -> bool {
+    /// True when an outcome may mutate this preset's breaker. A guarded
+    /// admission (Some) owns the outcome only if its generation matches the
+    /// breaker's current generation (a trip since admission makes it stale)
+    /// and no foreign probe reservation is live. An unguarded outcome (None)
+    /// must not close an OPEN breaker or touch a live reservation.
+    fn outcome_owned(
+        state: &PersistedState,
+        preset_id: &str,
+        admission: Option<&ProbeAdmission>,
+    ) -> bool {
         match state.presets.get(preset_id) {
-            Some(b) => b.probe_token.is_none() || b.probe_token == token,
+            Some(b) => match admission {
+                Some(a) => {
+                    b.generation == a.generation
+                        && (b.probe_token.is_none() || b.probe_token == a.token)
+                }
+                None => b.state != BreakerState::Open && b.probe_token.is_none(),
+            },
             None => true,
         }
     }
 
     /// Record a successful execution for a preset.
     pub fn record_success(&self, preset_id: &str) {
-        self.record_success_with_token(preset_id, None);
+        self.record_success_with_admission(preset_id, None);
     }
 
-    /// Token-aware variant of [`record_success`]: a stale outcome that does not
-    /// own the live probe reservation is ignored (the breaker stays half-open
-    /// and the reservation intact until the owning guard settles).
-    pub fn record_success_with_token(&self, preset_id: &str, token: Option<u64>) {
+    /// Admission-aware variant of [`record_success`]: a stale outcome (older
+    /// breaker generation, foreign probe reservation, or unguarded outcome
+    /// against an open/reserved breaker) is ignored.
+    pub fn record_success_with_admission(
+        &self,
+        preset_id: &str,
+        admission: Option<&ProbeAdmission>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !Self::outcome_owned(&state, preset_id, token) {
+        if !Self::outcome_owned(&state, preset_id, admission) {
             debug!("circuit breaker: ignoring stale success for reserved preset '{}'", preset_id);
             return;
         }
@@ -425,15 +450,15 @@ impl PresetFallbackRegistry {
     /// Record a failure for a preset. Returns true if the error is retryable
     /// (caller should try next preset).
     pub fn record_failure(&self, preset_id: &str, error_type: Option<&str>) -> bool {
-        self.record_failure_with_token(preset_id, error_type, None)
+        self.record_failure_with_admission(preset_id, error_type, None)
     }
 
-    /// Token-aware variant of [`record_failure`]; see [`record_success_with_token`].
-    pub fn record_failure_with_token(
+    /// Admission-aware variant of [`record_failure`]; see [`record_success_with_admission`].
+    pub fn record_failure_with_admission(
         &self,
         preset_id: &str,
         error_type: Option<&str>,
-        token: Option<u64>,
+        admission: Option<&ProbeAdmission>,
     ) -> bool {
         let reason = match error_type {
             Some(et) if RETRYABLE_ERROR_TYPES.iter().any(|r| et.contains(r)) => {
@@ -454,8 +479,8 @@ impl PresetFallbackRegistry {
         };
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !Self::outcome_owned(&state, preset_id, token) {
-            debug!("circuit breaker: ignoring stale failure for reserved preset '{}'", preset_id);
+        if !Self::outcome_owned(&state, preset_id, admission) {
+            debug!("circuit breaker: ignoring stale failure for preset '{}'", preset_id);
             return true;
         }
         let breaker = state.presets.entry(preset_id.to_string()).or_default();
@@ -468,16 +493,16 @@ impl PresetFallbackRegistry {
     /// Record failure from raw stderr/stdout content (for errors not caught
     /// by the structured parser).
     pub fn record_failure_from_output(&self, preset_id: &str, stderr: &str, stdout: &str) -> bool {
-        self.record_failure_from_output_with_token(preset_id, stderr, stdout, None)
+        self.record_failure_from_output_with_admission(preset_id, stderr, stdout, None)
     }
 
-    /// Token-aware variant of [`record_failure_from_output`]; see [`record_success_with_token`].
-    pub fn record_failure_from_output_with_token(
+    /// Admission-aware variant of [`record_failure_from_output`]; see [`record_success_with_admission`].
+    pub fn record_failure_from_output_with_admission(
         &self,
         preset_id: &str,
         stderr: &str,
         stdout: &str,
-        token: Option<u64>,
+        admission: Option<&ProbeAdmission>,
     ) -> bool {
         let combined = format!("{} {}", stderr, stdout).to_lowercase();
 
@@ -522,8 +547,8 @@ impl PresetFallbackRegistry {
         };
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !Self::outcome_owned(&state, preset_id, token) {
-            debug!("circuit breaker: ignoring stale output-failure for reserved preset '{}'", preset_id);
+        if !Self::outcome_owned(&state, preset_id, admission) {
+            debug!("circuit breaker: ignoring stale output-failure for preset '{}'", preset_id);
             return true;
         }
         let breaker = state.presets.entry(preset_id.to_string()).or_default();
@@ -625,6 +650,7 @@ pub struct ProbeAdmission {
     state: Arc<Mutex<PersistedState>>,
     preset_id: String,
     token: Option<u64>,
+    generation: u64,
     persist_path: PathBuf,
 }
 
@@ -632,6 +658,11 @@ impl ProbeAdmission {
     /// The reservation token this guard owns (Some only for half-open probes).
     pub fn token(&self) -> Option<u64> {
         self.token
+    }
+
+    /// The breaker generation this admission was stamped with.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -947,7 +978,7 @@ mod tests {
                 now_epoch().saturating_sub(1);
         }
         let probe = registry.try_admit("p").expect("probe admitted");
-        registry.record_success_with_token("p", probe.token());
+        registry.record_success_with_admission("p", Some(&probe));
         {
             let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
             let b = state.presets.get("p").unwrap();
@@ -1054,6 +1085,7 @@ mod tests {
             state: registry.state.clone(),
             preset_id: "p".to_string(),
             token: stale_token,
+            generation: 0,
             persist_path: dir.path().join("ai_preset_fallback.json"),
         };
         drop(forged);
@@ -1063,5 +1095,62 @@ mod tests {
         );
         drop(fresh);
         assert!(!registry.probe_reserved("p"));
+    }
+
+    /// P0: two CLOSED admissions; failure trips the breaker (generation bumps);
+    /// the other run's later success is from a stale generation and must be
+    /// rejected — the cooldown survives.
+    #[test]
+    fn test_stale_generation_success_cannot_close_open_breaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        let a = registry.try_admit("p").expect("admission A");
+        let b = registry.try_admit("p").expect("admission B");
+        // A fails -> trip, generation 1.
+        assert!(registry.record_failure_with_admission("p", Some("rate_limited"), Some(&a)));
+        {
+            let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.presets.get("p").unwrap().state, BreakerState::Open);
+            assert_eq!(state.presets.get("p").unwrap().generation, 1);
+        }
+        // B's success is generation 0 — stale, must be rejected.
+        registry.record_success_with_admission("p", Some(&b));
+        let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let br = state.presets.get("p").unwrap();
+        assert_eq!(br.state, BreakerState::Open, "stale success must not close an open breaker");
+        assert_eq!(br.generation, 1);
+        drop(a);
+        drop(b);
+    }
+
+    /// Reverse order: success (gen 0) then failure (gen 0, still current) ->
+    /// failure wins, breaker opens.
+    #[test]
+    fn test_same_generation_success_then_failure_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        let a = registry.try_admit("p").unwrap();
+        let b = registry.try_admit("p").unwrap();
+        registry.record_success_with_admission("p", Some(&a));
+        assert!(registry.record_failure_with_admission("p", Some("rate_limited"), Some(&b)));
+        let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(state.presets.get("p").unwrap().state, BreakerState::Open);
+        drop(a);
+        drop(b);
+    }
+
+    /// Unguarded (tokenless) success must not close an OPEN breaker.
+    #[test]
+    fn test_unguarded_success_rejected_while_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        registry.record_success("p"); // unguarded
+        let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            state.presets.get("p").unwrap().state,
+            BreakerState::Open,
+            "tokenless success must not close an open breaker"
+        );
     }
 }

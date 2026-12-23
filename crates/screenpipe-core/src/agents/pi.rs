@@ -1504,6 +1504,7 @@ impl PiExecutor {
         provider: Option<&str>,
         model: Option<&str>,
         provider_url: Option<&str>,
+        provider_api_key: Option<&str>,
     ) -> Result<()> {
         if matches!(
             provider,
@@ -1621,6 +1622,16 @@ impl PiExecutor {
                     other => (other, provider_url.unwrap_or(""), "$CUSTOM_API_KEY"),
                 };
 
+                // A concrete key carried by the resolved preset is authoritative
+                // for this provider URL — write it instead of the "$CUSTOM_API_KEY"
+                // env reference (which is unset in the app process, so pi would
+                // send an invalid key and every call fails AUTH_002/401) or a
+                // stale literal key left in models.json.
+                let api_key = match provider_api_key {
+                    Some(k) if !k.is_empty() && !k.starts_with('$') => k,
+                    _ => api_key,
+                };
+
                 // Pi's models.json schema requires baseUrl to have minLength: 1.
                 // Writing an empty baseUrl poisons the entire file and breaks ALL
                 // providers (including screenpipe cloud). Skip the entry instead.
@@ -1678,8 +1689,15 @@ impl PiExecutor {
                             // api (wire format): always set — it's a function of model
                             // family, not a user preference.
                             obj.insert("api".to_string(), json!(wire_api));
-                            // apiKey: respect user's existing if any.
-                            if !obj.contains_key("apiKey")
+                            // apiKey: a concrete preset key wins; otherwise respect
+                            // the user's existing value (e.g. a BYOK key for their
+                            // own models.json entry), else the env-var reference.
+                            let preset_key = provider_api_key.filter(|k| {
+                                !k.is_empty() && !k.starts_with('$')
+                            });
+                            if let Some(k) = preset_key {
+                                obj.insert("apiKey".to_string(), json!(k));
+                            } else if !obj.contains_key("apiKey")
                                 || obj
                                     .get("apiKey")
                                     .and_then(|v| v.as_str())
@@ -2821,6 +2839,7 @@ impl AgentExecutor for PiExecutor {
             provider,
             Some(&resolved_model),
             provider_url,
+            provider_api_key,
         )
         .await?;
         // Use filtered skills if permissions are configured, unfiltered otherwise
@@ -2884,6 +2903,7 @@ impl AgentExecutor for PiExecutor {
                 provider,
                 Some(&resolved_model),
                 provider_url,
+                provider_api_key,
             )
             .await?;
             output = self
@@ -3024,6 +3044,7 @@ impl AgentExecutor for PiExecutor {
             provider,
             Some(&resolved_model),
             provider_url,
+            provider_api_key,
         )
         .await?;
         // Use filtered skills if permissions are configured, unfiltered otherwise
@@ -3087,6 +3108,7 @@ impl AgentExecutor for PiExecutor {
                 provider,
                 Some(&resolved_model),
                 provider_url,
+                provider_api_key,
             )
             .await?;
             output = self
@@ -7250,6 +7272,7 @@ mod tests {
                 Some("screenpipe"),
                 Some(model),
                 None,
+                None,
             )
             .await
             .expect_err("retired model must fail before setup");
@@ -7763,6 +7786,7 @@ mod tests {
             Some("ollama"),
             Some("qwen3:8b"),
             Some("http://localhost:11434/v1"),
+            None,
         )
         .await
         .expect("ensure_pi_config should succeed");

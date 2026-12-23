@@ -2404,18 +2404,50 @@ enum DefaultPresetAdmission {
     ),
 }
 
+/// Breaker identity of the destination a workflow task will ACTUALLY run on.
+/// Workflow tasks keep their configured agent (pi), and Pi applies the saved
+/// Workflows AI choice (workflows-model.json) itself — so for task pipes the
+/// breaker must track that destination, not the chat default. Returns None for
+/// non-task pipes or when no explicit preset choice is saved (the run will use
+/// the default route / error out on its own).
+fn workflow_task_breaker_identity(pipes_dir: &Path, pipe_name: &str) -> Option<String> {
+    if !crate::workflows::workspace::is_task(pipe_name) {
+        return None;
+    }
+    let base = pipes_dir.parent()?;
+    let text = std::fs::read_to_string(base.join("workflows-model.json"))
+        .unwrap_or_else(|_| r#"{"mode":"intelligent"}"#.to_string());
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mode = value["mode"].as_str()?;
+    mode.strip_prefix("preset:")
+        .and_then(|id| {
+            let id = id.trim();
+            if id.is_empty() {
+                None
+            } else {
+                resolve_preset_with_identity(pipes_dir, id, false).map(|(identity, _)| identity)
+            }
+        })
+}
+
 /// Resolve the implicit `"default"` preset once and gate the launch on its
 /// circuit breaker, keyed by the concrete resolved destination. An omitted
 /// `preset:` authorizes ONLY this default route — never any other saved preset.
+/// `identity_override` re-keys admission/recording to the actual workflow
+/// destination for task pipes (see [`workflow_task_breaker_identity`]).
 fn admit_default_preset(
     registry: &preset_fallback::PresetFallbackRegistry,
     pipes_dir: &Path,
+    identity_override: Option<String>,
 ) -> DefaultPresetAdmission {
     match resolve_preset_with_identity(pipes_dir, "default", false) {
-        Some((identity, resolved)) => match registry.try_admit(&identity) {
-            Some(admission) => DefaultPresetAdmission::Admitted(identity, resolved, admission),
-            None => DefaultPresetAdmission::CoolingDown(identity),
-        },
+        Some((identity, resolved)) => {
+            let identity = identity_override.unwrap_or(identity);
+            match registry.try_admit(&identity) {
+                Some(admission) => DefaultPresetAdmission::Admitted(identity, resolved, admission),
+                None => DefaultPresetAdmission::CoolingDown(identity),
+            }
+        }
         None => DefaultPresetAdmission::NoDefault,
     }
 }
@@ -4620,7 +4652,11 @@ impl PipeManager {
             // breaker (keyed by the concrete resolved destination). An omitted
             // `preset:` authorizes only this default route, never another
             // saved preset.
-            match admit_default_preset(&self.fallback_registry, &self.pipes_dir) {
+            match admit_default_preset(
+                &self.fallback_registry,
+                &self.pipes_dir,
+                workflow_task_breaker_identity(&self.pipes_dir, name),
+            ) {
                 DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
                     default_admission = Some((identity, admission));
                     // Workflow tasks keep their configured agent: PiExecutor
@@ -4808,6 +4844,7 @@ impl PipeManager {
                 run_provider.as_deref(),
                 Some(&run_model),
                 run_provider_url.as_deref(),
+                run_api_key.as_deref(),
             )
             .await
             {
@@ -5105,16 +5142,18 @@ impl PipeManager {
             // held until the end of this task so the probe reservation covers
             // launch through outcome recording.
             if let Some((ref preset_identity, ref admission)) = default_admission_for_task {
-                let token = admission.token();
+                let guard = Some(admission);
                 if log.success {
-                    fallback_registry_for_task.record_success_with_token(preset_identity, token);
+                    fallback_registry_for_task
+                        .record_success_with_admission(preset_identity, guard);
                 } else if !was_cancelled {
-                    fallback_registry_for_task.record_failure_from_output_with_token(
-                        preset_identity,
-                        &log.stderr,
-                        &log.stdout,
-                        token,
-                    );
+                    fallback_registry_for_task
+                        .record_failure_from_output_with_admission(
+                            preset_identity,
+                            &log.stderr,
+                            &log.stdout,
+                            guard,
+                        );
                 }
             }
 
@@ -5326,19 +5365,29 @@ impl PipeManager {
                     let preset_id = preset_ids
                         .get(retry_depth)
                         .ok_or_else(|| anyhow!("pipe '{}': no presets configured", name))?;
-                    resolve_preset(&self.pipes_dir, preset_id)
-                        .map(|preset| {
-                            PresetResolution::Admitted(ResolvedPresetChoice {
-                                id: preset_id.clone(),
-                                index: retry_depth,
-                                preset,
-                                admission: None,
-                            })
-                        })
-                        .unwrap_or(PresetResolution::NoUsableSlot {
+                    match resolve_preset_with_identity(&self.pipes_dir, preset_id, false) {
+                        Some((identity, preset)) => {
+                            match self.fallback_registry.try_admit(&identity) {
+                                Some(admission) => {
+                                    default_admission = Some((identity.clone(), admission));
+                                    PresetResolution::Admitted(ResolvedPresetChoice {
+                                        id: identity,
+                                        index: retry_depth,
+                                        preset,
+                                        admission: None,
+                                    })
+                                }
+                                None => PresetResolution::NoUsableSlot {
+                                    missing: Vec::new(),
+                                    blocked: vec![identity],
+                                },
+                            }
+                        }
+                        None => PresetResolution::NoUsableSlot {
                             missing: vec![preset_id.clone()],
                             blocked: Vec::new(),
-                        })
+                        },
+                    }
                 } else {
                     resolve_configured_preset(
                         &self.pipes_dir,
@@ -5422,7 +5471,11 @@ impl PipeManager {
                 // gated on its circuit breaker keyed by the concrete resolved
                 // destination. An omitted `preset:` authorizes only this default
                 // route, never another saved preset.
-                match admit_default_preset(&self.fallback_registry, &self.pipes_dir) {
+                match admit_default_preset(
+                    &self.fallback_registry,
+                    &self.pipes_dir,
+                    workflow_task_breaker_identity(&self.pipes_dir, name),
+                ) {
                     DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
                         default_admission = Some((identity.clone(), admission));
                         info!(
@@ -5593,6 +5646,7 @@ impl PipeManager {
                     run_provider.as_deref(),
                     Some(&run_model),
                     run_provider_url.as_deref(),
+                    run_api_key.as_deref(),
                 )
                 .await
                 {
@@ -5742,15 +5796,15 @@ impl PipeManager {
                     // when the user adds a fallback preset later. Outcomes are
                     // token-checked so a stale run can't mutate a live probe.
                     if let Some(ref pid) = active_preset_id {
-                        let token = default_admission.as_ref().and_then(|(_, g)| g.token());
+                        let guard = default_admission.as_ref().map(|(_, g)| g);
                         if classified.success {
-                            self.fallback_registry.record_success_with_token(pid, token);
+                            self.fallback_registry.record_success_with_admission(pid, guard);
                         } else if !cancelled {
-                            self.fallback_registry.record_failure_from_output_with_token(
+                            self.fallback_registry.record_failure_from_output_with_admission(
                                 pid,
                                 &classified.stderr,
                                 &filtered_stdout,
-                                token,
+                                guard,
                             );
                         }
                     }
@@ -7249,19 +7303,30 @@ impl PipeManager {
                     } else if !preset_ids.is_empty() {
                         let choice = if is_enterprise_managed(config) {
                             let preset_id = &preset_ids[0];
-                            resolve_preset(&pipes_dir, preset_id)
-                                .map(|preset| {
-                                    PresetResolution::Admitted(ResolvedPresetChoice {
-                                        id: preset_id.clone(),
-                                        index: 0,
-                                        preset,
-                                        admission: None,
-                                    })
-                                })
-                                .unwrap_or(PresetResolution::NoUsableSlot {
+                            match resolve_preset_with_identity(&pipes_dir, preset_id, false) {
+                                Some((identity, preset)) => {
+                                    match fallback_registry.try_admit(&identity) {
+                                        Some(admission) => {
+                                            scheduler_default_admission =
+                                                Some((identity.clone(), admission));
+                                            PresetResolution::Admitted(ResolvedPresetChoice {
+                                                id: identity,
+                                                index: 0,
+                                                preset,
+                                                admission: None,
+                                            })
+                                        }
+                                        None => PresetResolution::NoUsableSlot {
+                                            missing: Vec::new(),
+                                            blocked: vec![identity],
+                                        },
+                                    }
+                                }
+                                None => PresetResolution::NoUsableSlot {
                                     missing: vec![preset_id.clone()],
                                     blocked: Vec::new(),
-                                })
+                                },
+                            }
                         } else {
                             resolve_configured_preset(
                                 &pipes_dir,
@@ -7409,7 +7474,11 @@ impl PipeManager {
                         // gated on its circuit breaker keyed by the concrete
                         // resolved destination. An omitted `preset:` authorizes only
                         // this default route, never another saved preset.
-                        match admit_default_preset(&fallback_registry, &pipes_dir) {
+                        match admit_default_preset(
+                            &fallback_registry,
+                            &pipes_dir,
+                            workflow_task_breaker_identity(&pipes_dir, name),
+                        ) {
                             DefaultPresetAdmission::Admitted(identity, resolved, admission) => {
                                 scheduler_default_admission = Some((identity.clone(), admission));
                                 info!(
@@ -7591,6 +7660,7 @@ impl PipeManager {
                             provider.as_deref(),
                             Some(&model),
                             provider_url.as_deref(),
+                            api_key.as_deref(),
                         )
                         .await
                         {
@@ -8148,17 +8218,17 @@ impl PipeManager {
                         // outcome recording; dropping it settles the probe reservation.
                         let _default_admission_guard = &scheduler_default_admission_task;
                         if let Some(ref preset_id) = active_preset_id {
-                            let token = scheduler_default_admission_task
+                            let guard = scheduler_default_admission_task
                                 .as_ref()
-                                .and_then(|(_, g)| g.token());
+                                .map(|(_, g)| g);
                             if log.success {
-                                fallback_registry.record_success_with_token(preset_id, token);
+                                fallback_registry.record_success_with_admission(preset_id, guard);
                             } else if !was_cancelled() {
-                                fallback_registry.record_failure_from_output_with_token(
+                                fallback_registry.record_failure_from_output_with_admission(
                                     preset_id,
                                     &log.stderr,
                                     &log.stdout,
-                                    token,
+                                    guard,
                                 );
                             }
                         }
@@ -15955,7 +16025,7 @@ Run the scheduled task.
         assert!(effective_preset_ids(&pipes_dir, &config).is_empty());
 
         // Healthy default admits.
-        match admit_default_preset(&registry, &pipes_dir) {
+        match admit_default_preset(&registry, &pipes_dir, None) {
             DefaultPresetAdmission::Admitted(identity, resolved, _guard) => {
                 assert_eq!(identity, "mistral vibe");
                 assert_eq!(resolved.model, "mistral-5-0-flash");
@@ -15965,7 +16035,7 @@ Run the scheduled task.
 
         // Confirmed transient throttling trips the breaker under the concrete id.
         assert!(registry.record_failure("mistral vibe", Some("rate_limited")));
-        match admit_default_preset(&registry, &pipes_dir) {
+        match admit_default_preset(&registry, &pipes_dir, None) {
             DefaultPresetAdmission::CoolingDown(identity) => assert_eq!(identity, "mistral vibe"),
             _ => panic!("cooling-down default must not be admitted"),
         }
