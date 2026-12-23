@@ -279,6 +279,51 @@ impl PipeStore for SqlitePipeStore {
         Ok(0)
     }
 
+    async fn list_active_executions(&self) -> Result<Vec<(i64, u32)>> {
+        use sqlx::Row;
+        // Only 'running' rows with a published pid: queued rows and
+        // pid-less running rows are ambiguous (launch may not have
+        // registered yet) and must never be reaped.
+        let rows = sqlx::query(
+            "SELECT id, pid FROM pipe_executions WHERE status = 'running' AND pid IS NOT NULL",
+        )
+        .fetch_all(&self.db.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<i64, _>("id"), r.get::<i64, _>("pid") as u32))
+            .collect())
+    }
+
+    async fn reap_dead_execution(&self, id: i64, pid: u32) -> Result<bool> {
+        use screenpipe_db::write_queue::PipeBindValue;
+        let now = Utc::now().to_rfc3339();
+        // Conditional on id + still-running + unfinished + observed pid, so a
+        // concurrent completion/cancellation always wins over the reaper.
+        let changed = self
+            .db
+            .pipe_execute_write_queued_counted(
+                id,
+                r#"UPDATE pipe_executions
+               SET status = 'failed',
+                   finished_at = ?1,
+                   error_type = 'interrupted',
+                   error_message = ?2
+               WHERE id = ?3 AND status = 'running' AND finished_at IS NULL AND pid = ?4"#,
+                vec![
+                    PipeBindValue::Text(now),
+                    PipeBindValue::Text(
+                        "process no longer running (killed or crashed); marked by the execution reaper"
+                            .into(),
+                    ),
+                    PipeBindValue::Int(id),
+                    PipeBindValue::Int(pid as i64),
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
     async fn get_scheduler_state(&self, pipe_name: &str) -> Result<Option<SchedulerState>> {
         let row = sqlx::query_as::<_, SchedulerStateRow>(
             r#"SELECT last_run_at, last_success_at, consecutive_failures

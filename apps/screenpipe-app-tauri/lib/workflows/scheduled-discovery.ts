@@ -168,12 +168,14 @@ function classifyExecutionErrorCode(execution: any): WorkflowAnalysisErrorCode {
 
 function job(execution: any): WorkflowAnalysisJob {
   const interrupted = execution.error_type === "interrupted" || execution.status === "interrupted";
+  const reaped = interrupted && /execution reaper|no longer running/i.test(execution.error_message || "");
   const status = interrupted ? "incomplete" : execution.status === "completed" ? "complete"
     : ["failed", "cancelled", "interrupted", "timed_out"].includes(execution.status) ? "failed"
     : execution.status === "running" ? "processing" : "queued";
   const errorCode = status === "failed" ? classifyExecutionErrorCode(execution) : undefined;
   return { id: String(execution.id), status, ...(errorCode ? { errorCode } : {}), startedAt: execution.started_at,
-    message: interrupted ? "Screenpipe restarted during the update. Resume to continue from saved progress."
+    message: reaped ? "The update stopped before it finished. Resume to continue from saved progress."
+      : interrupted ? "Screenpipe restarted during the update. Resume to continue from saved progress."
       : errorCode === "cancelled" ? "Update stopped. Your saved workflows are still available."
       : errorCode === "allowance_paused" ? "Workflow updates paused to preserve AI allowance. Manage usage to increase capacity or check reset times."
       : errorCode === "business_required" ? "Automatic workflow discovery requires Business. Your saved workflows are still available."

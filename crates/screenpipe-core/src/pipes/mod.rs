@@ -1096,7 +1096,10 @@ fn remove_pid_file(pipes_dir: &Path, pipe_name: &str) {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Check if a process with the given PID is still alive.
+/// Check if a process with the given PID is still alive. Conservative: only a
+/// verified exit (or a confirmed no-such-pid) makes this return false;
+/// access-denied and other indeterminate results mean UNKNOWN and are treated
+/// as alive, so a Boolean probe can never reap a live protected process.
 fn is_process_alive(pid: u32) -> bool {
     // 0 is reserved as the "claimed-but-no-child-yet" placeholder. Treating it as
     // alive on unix would be catastrophic — kill(0, 0) targets the whole process
@@ -1108,24 +1111,37 @@ fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // kill(pid, 0) checks existence without sending a signal
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM: process exists but is owned by another user — alive.
+        // ESRCH: no such process — confirmed dead. Anything else: alive.
+        (unsafe { *libc::__errno_location() }) == libc::EPERM
     }
     #[cfg(windows)]
     {
         use std::ptr;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess};
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         unsafe {
-            let handle = windows_sys::Win32::System::Threading::OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION,
-                0, // FALSE
-                pid,
-            );
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() || handle == ptr::null_mut() {
-                false
-            } else {
-                windows_sys::Win32::Foundation::CloseHandle(handle);
-                true
+                // ERROR_INVALID_PARAMETER: no such pid — confirmed dead.
+                // Anything else (e.g. ERROR_ACCESS_DENIED on a protected
+                // process) is indeterminate — treat as alive, never dead.
+                return GetLastError() != ERROR_INVALID_PARAMETER;
             }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            if ok == 0 {
+                return true; // indeterminate — alive
+            }
+            exit_code == STILL_ACTIVE as u32
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -1742,6 +1758,17 @@ pub trait PipeStore: Send + Sync {
     /// Mark any 'running' executions as failed (orphan recovery on startup).
     /// Returns the number of rows updated.
     async fn mark_orphaned_running(&self) -> Result<u32>;
+
+    /// List active 'running' executions that have a published child PID, as
+    /// (id, pid). Queued rows and running rows without a PID are ambiguous
+    /// (the launch may not have registered yet) and are deliberately excluded.
+    async fn list_active_executions(&self) -> Result<Vec<(i64, u32)>>;
+
+    /// Conditionally mark one execution as reaped. Matches id AND
+    /// status='running' AND finished_at IS NULL AND the observed pid, so a
+    /// concurrent completion/cancellation always wins. Returns whether a row
+    /// was actually changed.
+    async fn reap_dead_execution(&self, id: i64, pid: u32) -> Result<bool>;
 
     /// Get the scheduler state for a pipe.
     async fn get_scheduler_state(&self, pipe_name: &str) -> Result<Option<SchedulerState>>;
@@ -3515,6 +3542,54 @@ impl PipeManager {
                 Err(e) => {
                     warn!("pipe cleanup failed: {}", e);
                 }
+            }
+        }
+    }
+
+    /// Reap executions whose DB row says 'running' with a published child PID
+    /// that is confirmed dead (killed externally, OOM, crash without the pid
+    /// watcher firing). Without this, a dead child leaves a phantom "running"
+    /// row that pins the UI's "Updating workflows" spinner forever.
+    ///
+    /// Conservative by design: queued rows and running rows without a PID are
+    /// never touched (ambiguous — the launch may not have registered yet), and
+    /// `is_process_alive` only reports confirmed death. The write is conditional
+    /// (id + status='running' + finished_at IS NULL + pid), so the normal
+    /// runner/stop path always wins over this fallback. Runtime maps are only
+    /// cleaned after the conditional write confirms the row was still running.
+    pub async fn reap_dead_executions(&self) {
+        const MAX_REAPS_PER_PASS: usize = 50;
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let active = match store.list_active_executions().await {
+            Ok(active) => active,
+            Err(e) => {
+                warn!("execution reaper: could not list active executions: {}", e);
+                return;
+            }
+        };
+        for (id, pid) in active.into_iter().take(MAX_REAPS_PER_PASS) {
+            if is_process_alive(pid) {
+                continue;
+            }
+            match store.reap_dead_execution(id, pid).await {
+                Ok(true) => {
+                    info!("execution reaper: marked orphaned execution {} (pid {}) as failed", id, pid);
+                    let name = {
+                        let running_ids = self.running_execution_ids.lock().await;
+                        running_ids
+                            .iter()
+                            .find(|(_, eid)| **eid == id)
+                            .map(|(n, _)| n.clone())
+                    };
+                    if let Some(name) = name {
+                        self.running.lock().await.remove(&name);
+                        self.running_execution_ids.lock().await.remove(&name);
+                    }
+                }
+                Ok(false) => {} // already finished/cancelled by the normal path
+                Err(e) => warn!("execution reaper: failed to reap execution {}: {}", id, e),
             }
         }
     }
@@ -6443,6 +6518,7 @@ impl PipeManager {
             info!("pipe scheduler started (generation {})", generation);
             let mut last_run: HashMap<String, DateTime<Utc>> = HashMap::new();
             let mut last_cleanup = Instant::now();
+            let mut last_reap = Instant::now();
 
             // local_api_key is passed to each pipe subprocess via cmd.env() in the
             // executor — see PiExecutor::spawn_pi / spawn_pi_streaming.
@@ -7929,6 +8005,13 @@ impl PipeManager {
                         archive_old_pipe_logs_offloaded(pipes_dir.clone()).await,
                     );
                     last_cleanup = Instant::now();
+                }
+
+                // Reap executions whose child process died without finishing,
+                // so a phantom "running" row never pins the update spinner.
+                if last_reap.elapsed() >= std::time::Duration::from_secs(60) {
+                    fallback_runner.reap_dead_executions().await;
+                    last_reap = Instant::now();
                 }
 
                 // Retry deferred triggers next tick, newest last so the oldest are

@@ -2380,8 +2380,8 @@ async fn execute_single_write(
                     }
                 }
             }
-            query.execute(&mut **conn).await?;
-            Ok(WriteResult::Unit)
+            let result = query.execute(&mut **conn).await?;
+            Ok(WriteResult::Id(result.rows_affected() as i64))
         }
 
         WriteOp::PipeDeleteOldExecutions { keep_per_pipe } => {

@@ -333,14 +333,41 @@ impl DatabaseManager {
         sql: &str,
         binds: Vec<crate::write_queue::PipeBindValue>,
     ) -> Result<(), sqlx::Error> {
-        use crate::write_queue::WriteOp;
-        self.write_queue
+        use crate::write_queue::{WriteOp, WriteResult};
+        match self
+            .write_queue
             .submit(WriteOp::PipeUpdateExecution {
                 sql: sql.to_string(),
                 binds,
             })
-            .await?;
-        Ok(())
+            .await?
+        {
+            WriteResult::Id(_) | WriteResult::Unit => Ok(()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Same as `pipe_execute_write_queued`, but reports how many rows the
+    /// statement actually changed, so conditional reaper writes can tell a
+    /// real reap apart from a no-op (another writer already finished the row).
+    pub async fn pipe_execute_write_queued_counted(
+        &self,
+        _id: i64,
+        sql: &str,
+        binds: Vec<crate::write_queue::PipeBindValue>,
+    ) -> Result<u64, sqlx::Error> {
+        use crate::write_queue::{WriteOp, WriteResult};
+        match self
+            .write_queue
+            .submit(WriteOp::PipeUpdateExecution {
+                sql: sql.to_string(),
+                binds,
+            })
+            .await?
+        {
+            WriteResult::Id(n) => Ok(n.max(0) as u64),
+            _ => Ok(0),
+        }
     }
 
     /// Delete old pipe executions via the write queue.
