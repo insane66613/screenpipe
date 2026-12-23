@@ -117,7 +117,8 @@ impl PresetBreaker {
         self.reason = Some(reason);
         self.failure_count += 1;
         self.success_streak = 0;
-        self.probe_token = None;
+        // NOTE: probe_token is settled only by the owning ProbeAdmission's
+        // Drop — a stale outcome from another run must not clear a live probe.
 
         let base = reason.base_cooldown();
         let multiplier = 2u64.pow((self.failure_count - 1).min(6)); // cap at 2^6 = 64x
@@ -137,7 +138,6 @@ impl PresetBreaker {
     /// Record a success. After 5 consecutive successes, reset backoff.
     pub fn record_success(&mut self) {
         self.state = BreakerState::Closed;
-        self.probe_token = None;
         self.success_streak += 1;
         if self.success_streak >= 5 {
             self.failure_count = 0;
@@ -394,9 +394,29 @@ impl PresetFallbackRegistry {
             .unwrap_or(false)
     }
 
+    /// True when an outcome carrying `token` may mutate this preset's breaker:
+    /// either no probe is reserved, or the reservation belongs to that token.
+    fn outcome_owned(state: &PersistedState, preset_id: &str, token: Option<u64>) -> bool {
+        match state.presets.get(preset_id) {
+            Some(b) => b.probe_token.is_none() || b.probe_token == token,
+            None => true,
+        }
+    }
+
     /// Record a successful execution for a preset.
     pub fn record_success(&self, preset_id: &str) {
+        self.record_success_with_token(preset_id, None);
+    }
+
+    /// Token-aware variant of [`record_success`]: a stale outcome that does not
+    /// own the live probe reservation is ignored (the breaker stays half-open
+    /// and the reservation intact until the owning guard settles).
+    pub fn record_success_with_token(&self, preset_id: &str, token: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::outcome_owned(&state, preset_id, token) {
+            debug!("circuit breaker: ignoring stale success for reserved preset '{}'", preset_id);
+            return;
+        }
         let breaker = state.presets.entry(preset_id.to_string()).or_default();
         breaker.record_success();
         self.persist(&state);
@@ -405,6 +425,16 @@ impl PresetFallbackRegistry {
     /// Record a failure for a preset. Returns true if the error is retryable
     /// (caller should try next preset).
     pub fn record_failure(&self, preset_id: &str, error_type: Option<&str>) -> bool {
+        self.record_failure_with_token(preset_id, error_type, None)
+    }
+
+    /// Token-aware variant of [`record_failure`]; see [`record_success_with_token`].
+    pub fn record_failure_with_token(
+        &self,
+        preset_id: &str,
+        error_type: Option<&str>,
+        token: Option<u64>,
+    ) -> bool {
         let reason = match error_type {
             Some(et) if RETRYABLE_ERROR_TYPES.iter().any(|r| et.contains(r)) => {
                 if et.contains("rate_limit") {
@@ -424,6 +454,10 @@ impl PresetFallbackRegistry {
         };
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::outcome_owned(&state, preset_id, token) {
+            debug!("circuit breaker: ignoring stale failure for reserved preset '{}'", preset_id);
+            return true;
+        }
         let breaker = state.presets.entry(preset_id.to_string()).or_default();
         breaker.trip(reason);
         self.persist(&state);
@@ -434,6 +468,17 @@ impl PresetFallbackRegistry {
     /// Record failure from raw stderr/stdout content (for errors not caught
     /// by the structured parser).
     pub fn record_failure_from_output(&self, preset_id: &str, stderr: &str, stdout: &str) -> bool {
+        self.record_failure_from_output_with_token(preset_id, stderr, stdout, None)
+    }
+
+    /// Token-aware variant of [`record_failure_from_output`]; see [`record_success_with_token`].
+    pub fn record_failure_from_output_with_token(
+        &self,
+        preset_id: &str,
+        stderr: &str,
+        stdout: &str,
+        token: Option<u64>,
+    ) -> bool {
         let combined = format!("{} {}", stderr, stdout).to_lowercase();
 
         // Bare "quota"/"billing" is deliberately avoided here: a transient rate
@@ -477,6 +522,10 @@ impl PresetFallbackRegistry {
         };
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::outcome_owned(&state, preset_id, token) {
+            debug!("circuit breaker: ignoring stale output-failure for reserved preset '{}'", preset_id);
+            return true;
+        }
         let breaker = state.presets.entry(preset_id.to_string()).or_default();
         breaker.trip(reason);
         self.persist(&state);
@@ -577,6 +626,13 @@ pub struct ProbeAdmission {
     preset_id: String,
     token: Option<u64>,
     persist_path: PathBuf,
+}
+
+impl ProbeAdmission {
+    /// The reservation token this guard owns (Some only for half-open probes).
+    pub fn token(&self) -> Option<u64> {
+        self.token
+    }
 }
 
 impl Drop for ProbeAdmission {
@@ -890,12 +946,45 @@ mod tests {
             state.presets.get_mut("p").unwrap().cooldown_until =
                 now_epoch().saturating_sub(1);
         }
-        let _probe = registry.try_admit("p").expect("probe admitted");
-        registry.record_success("p");
+        let probe = registry.try_admit("p").expect("probe admitted");
+        registry.record_success_with_token("p", probe.token());
+        {
+            let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let b = state.presets.get("p").unwrap();
+            assert_eq!(b.state, BreakerState::Closed);
+            // Outcome recording alone must not clear a live reservation...
+            assert!(b.probe_token.is_some());
+        }
+        // ...only the owning guard's Drop settles it.
+        drop(probe);
         let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-        let b = state.presets.get("p").unwrap();
-        assert_eq!(b.state, BreakerState::Closed);
-        assert_eq!(b.probe_token, None);
+        assert_eq!(state.presets.get("p").unwrap().probe_token, None);
+    }
+
+    /// A stale outcome (no owning token) must not clear a live probe's
+    /// reservation: late success from an older closed-state run while a newer
+    /// probe holds the slot.
+    #[test]
+    fn test_stale_outcome_does_not_clear_live_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PresetFallbackRegistry::new(dir.path());
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        registry.force_cooldown_elapsed_for_test("p");
+        let probe = registry.try_admit("p").expect("probe admitted");
+        assert!(registry.probe_reserved("p"));
+        // Stale success/failure from an unrelated (unguarded) run:
+        registry.record_success("p");
+        assert!(
+            registry.probe_reserved("p"),
+            "stale record_success must not clear the live probe reservation"
+        );
+        assert!(registry.record_failure("p", Some("rate_limited")));
+        assert!(
+            registry.probe_reserved("p"),
+            "stale record_failure must not clear the live probe reservation"
+        );
+        drop(probe);
+        assert!(!registry.probe_reserved("p"));
     }
 
     /// Old persisted state without `probe_outstanding` still deserializes.

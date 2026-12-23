@@ -1833,6 +1833,10 @@ struct ResolvedPresetChoice {
     id: String,
     index: usize,
     preset: ResolvedPreset,
+    /// Circuit-breaker admission for the picked slot (probe reservation on a
+    /// half-open breaker). Held by the caller through launch and outcome
+    /// recording; Drop settles the reservation.
+    admission: Option<preset_fallback::ProbeAdmission>,
 }
 
 /// Read the ChatGPT OAuth access token, with auto-refresh if expired.
@@ -2477,17 +2481,23 @@ fn resolve_configured_preset(
 
     while search_floor < max_attempts {
         let (preset_id, index) = registry.pick_preset_with_floor(preset_ids, search_floor)?;
-        // A half-open probe reserved by an in-flight no-preset run on the same
-        // breaker key must not be double-launched by an explicit chain.
-        if registry.probe_reserved(preset_id) {
-            search_floor = index + 1;
-            continue;
-        }
+        // Atomic admission on the same breaker key as no-preset runs: a
+        // half-open probe already reserved by an in-flight run blocks this
+        // pick (advance the floor); an unreserved half-open slot is reserved
+        // here and the guard travels with the choice through execution.
+        let admission = match registry.try_admit(preset_id) {
+            Some(admission) => Some(admission),
+            None => {
+                search_floor = index + 1;
+                continue;
+            }
+        };
         if let Some(preset) = resolve_preset(pipes_dir, preset_id) {
             return Some(ResolvedPresetChoice {
                 id: preset_id.to_string(),
                 index,
                 preset,
+                admission,
             });
         }
         warn!(
@@ -5055,14 +5065,16 @@ impl PipeManager {
             // classification. Skipped on cancellation; the admission guard is
             // held until the end of this task so the probe reservation covers
             // launch through outcome recording.
-            if let Some((ref preset_identity, _admission)) = default_admission_for_task {
+            if let Some((ref preset_identity, ref admission)) = default_admission_for_task {
+                let token = admission.token();
                 if log.success {
-                    fallback_registry_for_task.record_success(preset_identity);
+                    fallback_registry_for_task.record_success_with_token(preset_identity, token);
                 } else if !was_cancelled {
-                    fallback_registry_for_task.record_failure_from_output(
+                    fallback_registry_for_task.record_failure_from_output_with_token(
                         preset_identity,
                         &log.stderr,
                         &log.stdout,
+                        token,
                     );
                 }
             }
@@ -5279,6 +5291,7 @@ impl PipeManager {
                         id: preset_id.clone(),
                         index: retry_depth,
                         preset,
+                        admission: None,
                     })
                 } else {
                     resolve_configured_preset(
@@ -5295,7 +5308,11 @@ impl PipeManager {
                             id: preset_id,
                             index: idx,
                             preset: mut resolved,
+                            admission,
                         } = choice;
+                        if let Some(guard) = admission {
+                            default_admission = Some((preset_id.clone(), guard));
+                        }
                         prepare_preset_for_run(&config, &mut resolved);
                         info!(
                             "pipe '{}': using preset '{}' → model={}, provider={:?}{}",
@@ -5662,15 +5679,18 @@ impl PipeManager {
                     let _default_admission_guard = &default_admission;
                     // Update circuit breaker state — always record failures
                     // even with a single preset, so the breaker is pre-tripped
-                    // when the user adds a fallback preset later.
+                    // when the user adds a fallback preset later. Outcomes are
+                    // token-checked so a stale run can't mutate a live probe.
                     if let Some(ref pid) = active_preset_id {
+                        let token = default_admission.as_ref().and_then(|(_, g)| g.token());
                         if classified.success {
-                            self.fallback_registry.record_success(pid);
+                            self.fallback_registry.record_success_with_token(pid, token);
                         } else if !cancelled {
-                            self.fallback_registry.record_failure_from_output(
+                            self.fallback_registry.record_failure_from_output_with_token(
                                 pid,
                                 &classified.stderr,
                                 &filtered_stdout,
+                                token,
                             );
                         }
                     }
@@ -7174,6 +7194,7 @@ impl PipeManager {
                                     id: preset_id.clone(),
                                     index: 0,
                                     preset,
+                                    admission: None,
                                 }
                             })
                         } else {
@@ -7190,7 +7211,11 @@ impl PipeManager {
                                     id: preset_id,
                                     index: preset_idx,
                                     preset: mut resolved,
+                                    admission,
                                 } = choice;
+                                if let Some(guard) = admission {
+                                    scheduler_default_admission = Some((preset_id.clone(), guard));
+                                }
                                 prepare_preset_for_run(config, &mut resolved);
                                 info!("scheduler: pipe '{}' using preset '{}' → model={}, provider={:?}",
                                         name, preset_id, resolved.model, resolved.provider);
@@ -8044,13 +8069,17 @@ impl PipeManager {
                         // outcome recording; dropping it settles the probe reservation.
                         let _default_admission_guard = &scheduler_default_admission_task;
                         if let Some(ref preset_id) = active_preset_id {
+                            let token = scheduler_default_admission_task
+                                .as_ref()
+                                .and_then(|(_, g)| g.token());
                             if log.success {
-                                fallback_registry.record_success(preset_id);
+                                fallback_registry.record_success_with_token(preset_id, token);
                             } else if !was_cancelled() {
-                                fallback_registry.record_failure_from_output(
+                                fallback_registry.record_failure_from_output_with_token(
                                     preset_id,
                                     &log.stderr,
                                     &log.stdout,
+                                    token,
                                 );
                             }
                         }
@@ -15883,17 +15912,25 @@ Run the scheduled task.
         let preset_ids = effective_preset_ids(&pipes_dir, &config);
         assert_eq!(preset_ids, ["a", "b"]);
 
-        // No reservation: picks "a".
+        // No reservation: picks "a" (closed breaker admits without a probe).
         let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
         assert_eq!(choice.id, "a");
+        assert!(choice.admission.is_some());
+        assert!(!registry.probe_reserved("a"), "closed breaker reserves no probe");
+        drop(choice);
 
-        // Reserve a's half-open probe (as a no-preset run would), then the
-        // explicit chain must advance to "b".
+        // Trip "a", let cooldown expire, then resolve again: the half-open slot
+        // is atomically reserved by THIS resolve (guard held via choice).
         assert!(registry.record_failure("a", Some("rate_limited")));
         registry.force_cooldown_elapsed_for_test("a");
-        let _probe = registry.try_admit("a").expect("probe reserved on a");
-        assert!(registry.probe_reserved("a"));
         let choice = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
-        assert_eq!(choice.id, "b", "reserved preset must be skipped");
+        assert_eq!(choice.id, "a");
+        assert!(registry.probe_reserved("a"), "resolve must reserve the probe");
+        // A concurrent resolve (either order) must now advance to "b".
+        let choice2 = resolve_configured_preset(&pipes_dir, &registry, &preset_ids, 0).unwrap();
+        assert_eq!(choice2.id, "b", "reserved preset must be skipped");
+        drop(choice);
+        drop(choice2);
+        assert!(!registry.probe_reserved("a"), "guards settle on drop");
     }
 }
